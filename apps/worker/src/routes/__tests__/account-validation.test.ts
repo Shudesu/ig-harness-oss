@@ -62,3 +62,36 @@ it('stops further calls in the same client after Meta throttles a request', asyn
 finally {
     f.sqlite.close();
 } });
+it('explains a non-numeric IG User ID in Japanese instead of an opaque 400', async () => { const f = await fixture(); try {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const response = await f.request('/api/accounts', 'POST', { igUserId: '@my_shop', accessToken: 'IGAAtoken' });
+    expect(response.status).toBe(400);
+    expect((await response.json() as any).error).toContain('数字');
+    expect(fetchMock).not.toHaveBeenCalled();
+}
+finally {
+    f.sqlite.close();
+} });
+it('cleans a pasted token (newline, quotes, Bearer) and a blank/full-width user id before validating', async () => { const f = await fixture(); try {
+    const fetchMock = vi.fn().mockResolvedValue(new Response('{"user_id":"222","username":"verified_user"}'));
+    vi.stubGlobal('fetch', fetchMock);
+    const response = await f.request('/api/accounts', 'POST', { igUserId: '  ', accessToken: '  Bearer "IGAAabc def"\n' });
+    expect(response.status).toBe(201);
+    expect(String(fetchMock.mock.calls[0]?.[0])).not.toMatch(/Bearer|%20|IGAAabc%20/);
+    expect(JSON.stringify(fetchMock.mock.calls[0])).toContain('IGAAabcdef');
+}
+finally {
+    f.sqlite.close();
+} });
+it('returns Japanese next-step guidance when Meta rejects the token', async () => { const f = await fixture(); try {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{"error":{"code":190}}', { status: 401 })));
+    const response = await f.request('/api/accounts', 'POST', { accessToken: 'expired' });
+    expect(response.status).toBe(400);
+    const error = (await response.json() as any).error as string;
+    expect(error).toContain('期限切れ');
+    expect(error).toContain('保存されていません');
+}
+finally {
+    f.sqlite.close();
+} });
