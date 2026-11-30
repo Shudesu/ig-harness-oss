@@ -3,8 +3,16 @@ import { randomBytes } from 'node:crypto';
 import { validateInstagramToken } from './instagram-api.js';
 export interface MetaCredentials { metaAppSecret: string; metaAccessToken: string; metaVerifyToken: string; igUserId: string; igUsername: string }
 export async function promptMetaCredentials(): Promise<MetaCredentials> {
-  p.log.info('Instagram API with Instagram Login を使用します。Instagram → InstagramログインによるAPI設定のシークレットとアクセストークンを用意してください。Facebook Page Access Token は使用しません。');
-  const secret = await p.password({ message: 'Instagram App Secret', validate: (v) => v.trim().length < 10 ? 'シークレットを入力してください' : undefined });
+  p.log.info([
+    'Instagram API with Instagram Login を使用します。',
+    'Meta for Developers でアプリを選択し、ユースケース → カスタマイズ → InstagramログインによるAPI設定 を開いてください。',
+    '画面上部の Instagram app secret を入力してください。アプリの設定 → ベーシックの App Secret は使用しません。',
+    '同じAPI設定画面で Instagram Login のアクセストークンを用意してください。Facebook Page Access Token は使用しません。',
+  ].join('\n'));
+  const secret = await p.password({
+    message: 'Instagram app secret（API設定画面の上部）',
+    validate: (v) => v.trim().length < 10 ? 'Instagram app secret を入力してください' : undefined,
+  });
   if (p.isCancel(secret)) throw new Error('Setup canceled');
   const token = await p.password({ message: 'Instagram Login access token（接頭辞ではなくAPI応答で検証）', validate: (v) => v.trim().length < 20 ? 'トークンを入力してください' : undefined });
   if (p.isCancel(token)) throw new Error('Setup canceled');
