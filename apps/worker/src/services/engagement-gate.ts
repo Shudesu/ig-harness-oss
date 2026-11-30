@@ -1,3 +1,4 @@
+import { issueTrackingToken, type TrackingEnv } from '../lib/tracking-token.js';
 import { InstagramApiError } from '@ig-harness/ig-sdk';
 import { messagingEligibility } from './messaging-window.js';
 import { enqueueCommentRuleJob } from './comment-rule-jobs.js';
@@ -6,6 +7,7 @@ import type { EngagementGate, GateDelivery } from '@ig-harness/db';
 import type { UserProfile, RichMessageBlock, RichMessageContext } from '@ig-harness/ig-sdk';
 import { resolveLineCrossLinkUrl, type IgAccountRef } from './line-cross-link.js';
 import { recordDmFailure } from '../lib/health.js';
+import { isOutboundPaused } from './human-touch.js';
 
 /**
  * Compute the outbound reward URL for one recipient, optionally rewritten
@@ -30,12 +32,13 @@ async function effectiveRewardUrl(
  * of this worker (e.g. `https://ig-harness.noda-c40.workers.dev`); we get
  * it from env.WORKER_URL so the link works off the correct deployment.
  */
-export function wrapClickTracking(
+export async function wrapClickTracking(
   workerBaseUrl: string,
   gateId: string,
   destinationUrl: string,
   igsid?: string,
-): string {
+  env: TrackingEnv = {},
+): Promise<string> {
   if (!destinationUrl || !/^https?:\/\//.test(destinationUrl)) return destinationUrl;
   // base64url encode the destination so it survives in a query param
   const b64 = btoa(encodeURIComponent(destinationUrl).replace(/%([0-9A-F]{2})/g, (_, h) =>
@@ -45,7 +48,8 @@ export function wrapClickTracking(
     .replace(/\//g, '_')
     .replace(/=+$/, '');
   const base = workerBaseUrl.replace(/\/$/, '');
-  const igPart = igsid ? `&ig=${encodeURIComponent(igsid)}` : '';
+  const token = igsid ? await issueTrackingToken(env, { purpose: 'gate', linkId: gateId, igsid, destination: destinationUrl }) : null;
+  const igPart = token ? `&t=${encodeURIComponent(token)}` : '';
   return `${base}/click/${gateId}?u=${b64}${igPart}`;
 }
 
@@ -157,7 +161,7 @@ export async function triggerGateForComment(
       accountId: args.accountId, ruleId: `gate:${gate.id}`, commentId: args.commentId, followerId: args.follower.id,
       messageType: 'text', body: JSON.stringify({ text: `${gate.initial_dm_text}\n\n続けるには、このメッセージに返信してください。` }),
       replyText: reply, delaySeconds: 0, mediaId: args.postId, commentCreatedAt: args.commentCreatedAt,
-      gateDeliveryId: delivery.id, isLive: args.isLive,
+      gateDeliveryId: delivery.id, isLive: args.isLive, replyMode: gate.comment_reply_mode === 'mention' ? 'mention' : 'thread',
     });
     return true; // Only one gate per comment
   }
@@ -466,7 +470,7 @@ async function deliverReward(
   const baseUrl = await effectiveRewardUrl(db, gate, delivery.igsid, igAccount);
   const trackedRewardUrl =
     workerBaseUrl && baseUrl
-      ? wrapClickTracking(workerBaseUrl, gate.id, baseUrl, delivery.igsid)
+      ? await wrapClickTracking(workerBaseUrl, gate.id, baseUrl, delivery.igsid, igAccount?.security)
       : baseUrl ?? null;
 
   // Delivery log: the operator-visible audit trail showing which tracked
@@ -561,6 +565,8 @@ export async function processFollowupDrip(
   igAccount?: IgAccountRef,
   accountId?: string,
 ): Promise<{ sent: number; skipped: number }> {
+  // Operator stop switch: followups stay queued, resume after unpausing.
+  if (await isOutboundPaused(db)) return { sent: 0, skipped: 0 };
   const now = new Date().toISOString().slice(0, 19) + 'Z';
   // When accountId is given, scope the due extraction to deliveries whose
   // gate belongs to that IG account (multi-account cron loop).
@@ -661,7 +667,7 @@ async function sendFollowupStep(
   const baseUrl = await effectiveRewardUrl(db, gate, igsid, igAccount);
   const trackedRewardUrl =
     workerBaseUrl && baseUrl
-      ? wrapClickTracking(workerBaseUrl, gate.id, baseUrl, igsid)
+      ? await wrapClickTracking(workerBaseUrl, gate.id, baseUrl, igsid, igAccount?.security)
       : baseUrl ?? '';
 
   const expandedText = expandIgsidPlaceholder(
@@ -688,7 +694,7 @@ async function sendFollowupStep(
     // a placeholder that already got the wrapped value).
     let buttonUrl = step.button_url.replace(/\{\{?\s*REWARD_URL\s*\}?\}/g, trackedRewardUrl);
     if (workerBaseUrl && /^https?:\/\//.test(buttonUrl) && !buttonUrl.includes('/click/')) {
-      buttonUrl = wrapClickTracking(workerBaseUrl, gate.id, buttonUrl, igsid);
+      buttonUrl = await wrapClickTracking(workerBaseUrl, gate.id, buttonUrl, igsid, igAccount?.security);
     }
     await igClient.sendGenericTemplate(igsid, [
       {

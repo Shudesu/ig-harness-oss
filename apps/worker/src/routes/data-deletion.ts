@@ -1,3 +1,4 @@
+import { readAppSecret } from '../lib/credential-crypto.js';
 import { Hono } from 'hono';
 import { listIgAccounts } from '@ig-harness/db';
 import { escapeHtml, sha256, verifySignedRequest } from '../lib/security.js';
@@ -20,7 +21,7 @@ dataDeletion.post('/data-deletion', async (c) => {
   } catch { return c.json({ error: 'Invalid signed request' }, 400); }
   if (typeof signed !== 'string' || signed.length > 8192) return c.json({ error: 'Invalid signed request' }, 400);
   const accounts = await listIgAccounts(c.env.DB);
-  const secrets = [...new Set([c.env.IG_APP_SECRET, ...accounts.map((a) => a.app_secret)].filter((s): s is string => !!s))];
+  const secrets = [...new Set([c.env.IG_APP_SECRET, ...await Promise.all(accounts.map((a) => readAppSecret(a, c.env)))].filter((s): s is string => !!s))];
   let subject: string | undefined;
   let fingerprint = '';
   for (const secret of secrets) {
@@ -68,7 +69,7 @@ dataDeletion.post('/api/data-deletion/:code/resolve', requireRole('owner'), asyn
   if (body.identityVerified !== true || !body.accountId) return c.json({ error: 'Verified identity and accountId are required' }, 400);
   if (body.followerId !== undefined && (!Number.isSafeInteger(body.followerId) || body.followerId < 1)) return c.json({ error: 'Invalid followerId' }, 400);
   const account = (await listIgAccounts(c.env.DB)).find((a) => a.id === body.accountId);
-  if (!account || await sha256(account.app_secret || c.env.IG_APP_SECRET) !== request.app_fingerprint) return c.json({ error: 'Account is outside the signed request app' }, 400);
+  if (!account || await sha256((await readAppSecret(account, c.env)) || c.env.IG_APP_SECRET) !== request.app_fingerprint) return c.json({ error: 'Account is outside the signed request app' }, 400);
   const db = c.env.DB;
   const scoped = body.followerId !== undefined;
   const condition = `account_id = ?${scoped ? ' AND id = ?' : ''}`;
@@ -84,7 +85,7 @@ dataDeletion.post('/api/data-deletion/:code/resolve', requireRole('owner'), asyn
     UNION ALL SELECT 1 FROM comment_rule_jobs WHERE account_id=? AND status='processing'
     UNION ALL SELECT 1 FROM active_mutations LIMIT 1`).bind(account.id, account.id, account.id).first();
   if (busy) return c.json({ error: 'Account has in-flight delivery work; retry after it settles' }, 409);
-  for (const table of ['messages_log', 'link_clicks', 'form_submissions', 'follower_scenarios', 'follower_tags', 'gate_deliveries', 'broadcast_recipients', 'comment_rule_jobs']) {
+  for (const table of ['messages_log', 'link_clicks', 'form_submissions', 'follower_scenarios', 'follower_tags', 'gate_deliveries', 'broadcast_recipients', 'comment_rule_jobs', 'delivery_failures']) {
     statements.push(db.prepare(`DELETE FROM ${table} WHERE follower_id IN (SELECT id FROM followers WHERE ${condition})`).bind(...values));
   }
   statements.push(db.prepare(`DELETE FROM gate_clicks WHERE gate_id IN (SELECT id FROM engagement_gates WHERE account_id=?) AND igsid IN (SELECT igsid FROM followers WHERE ${condition})`).bind(account.id, ...values));
@@ -93,7 +94,7 @@ dataDeletion.post('/api/data-deletion/:code/resolve', requireRole('owner'), asyn
   statements.push(db.prepare(`UPDATE webhook_events SET payload=NULL, subject_id=NULL, status='completed', finished_at=? WHERE account_id=?${scoped ? ` AND subject_id IN (SELECT igsid FROM followers WHERE ${condition})` : ''}`).bind(new Date().toISOString(), account.id, ...(scoped ? values : [])));
   statements.push(db.prepare(`DELETE FROM followers WHERE ${condition}`).bind(...values));
   if (!scoped) {
-    for (const table of ['media_posts', 'broadcasts', 'engagement_gates', 'scenarios', 'forms', 'tracked_links', 'tags', 'rich_messages', 'comment_rules']) {
+    for (const table of ['media_posts', 'broadcasts', 'engagement_gates', 'scenarios', 'forms', 'tracked_links', 'tags', 'rich_messages', 'comment_rules', 'delivery_failures']) {
       statements.push(db.prepare(`DELETE FROM ${table} WHERE account_id=?`).bind(account.id));
     }
     // Keep the account tombstone so a stale env token cannot recreate it.

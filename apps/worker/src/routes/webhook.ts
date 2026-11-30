@@ -1,3 +1,4 @@
+import { readAppSecret, type CredentialEnv } from '../lib/credential-crypto.js';
 import { messagingEligibility } from '../services/messaging-window.js';
 import { armScheduler } from '../lib/scheduler-client.js';
 import { beginActivity, endActivity } from '../lib/activity.js';
@@ -21,9 +22,12 @@ import { handleFollowCheckPostback, triggerGateForComment, triggerGateForDmKeywo
 import type { IgAccountRef } from '../services/line-cross-link.js';
 import { listIgAccounts, getIgAccountById } from '@ig-harness/db';
 import { ensureDefaultAccount, pickAccountForEntry, toIgAccountRef, getAccountClient } from '../lib/accounts.js';
-import { recordWebhookReceived } from '../lib/health.js';
+import { recordWebhookReceived, recordSignatureFailure, recordSignatureSuccess } from '../lib/health.js';
 import { queueWebhookEvents, drainWebhookEvents } from '../services/webhook-queue.js';
-import { enqueueCommentRuleJob, processCommentRuleJobs, resumeCommentJobs } from '../services/comment-rule-jobs.js';
+import { hideCommentIfModerated } from '../lib/comment-moderation.js';
+import { enqueueCommentRuleJob, normalizeReplyMode, processCommentRuleJobs, resumeCommentJobs } from '../services/comment-rule-jobs.js';
+import { forwardLinkedInstagramEngagement } from '../services/line-mileage.js';
+import { isOutboundPaused } from '../services/human-touch.js';
 import type { IgAccount } from '@ig-harness/db';
 import type { Env } from '../index.js';
 
@@ -43,6 +47,27 @@ export function parsePostbackPayload(raw: string): PostbackPayload {
 }
 
 const webhook = new Hono<Env>();
+
+/**
+ * Estimate which accounts a webhook body belongs to, for the signature-failure
+ * counter only. Reads nothing but `entry[].id` from the (unverified) body and
+ * never throws — a malformed body simply yields no account ids.
+ */
+export function estimateAccountsForBody(rawBody: string, accounts: IgAccount[]): string[] {
+  try {
+    const parsed = JSON.parse(rawBody) as { object?: unknown; entry?: Array<{ id?: unknown }> };
+    if (parsed?.object !== 'instagram' || !Array.isArray(parsed.entry)) return [];
+    const ids = new Set<string>();
+    for (const entry of parsed.entry) {
+      if (typeof entry?.id !== 'string') continue;
+      const account = pickAccountForEntry(accounts, entry.id);
+      if (account) ids.add(account.id);
+    }
+    return [...ids];
+  } catch {
+    return [];
+  }
+}
 
 // GET /webhook — Meta verification challenge
 webhook.get('/webhook', async (c) => {
@@ -75,11 +100,12 @@ webhook.post('/webhook', async (c) => {
   // accounts connected through a different Meta App also validate.
   await ensureDefaultAccount(c.env, c.env.DB);
   const accounts = await listIgAccounts(c.env.DB);
-  const secrets = [c.env.IG_APP_SECRET, ...accounts.map((a) => a.app_secret)]
+  const secrets = [c.env.IG_APP_SECRET, ...await Promise.all(accounts.map((a) => readAppSecret(a, c.env)))]
     .filter((sec): sec is string => !!sec)
     .filter((sec, i, arr) => arr.indexOf(sec) === i);
   // Empty/missing header is immediately invalid — skip the secret loop.
   if (!signature) {
+    c.executionCtx.waitUntil(recordSignatureFailure(db, estimateAccountsForBody(rawBody, accounts)).catch(() => {}));
     return c.json({ error: 'invalid signature' }, 403);
   }
 
@@ -93,6 +119,9 @@ webhook.post('/webhook', async (c) => {
     }
   }
   if (!valid) {
+    // B-02: record the rejection (count + last time, per estimated account).
+    // The unverified body is used only to estimate the account — never processed.
+    c.executionCtx.waitUntil(recordSignatureFailure(db, estimateAccountsForBody(rawBody, accounts)).catch(() => {}));
     console.warn('[webhook] signature verification failed; rejecting request');
     return c.json({ error: 'invalid signature' }, 403);
   }
@@ -116,7 +145,7 @@ webhook.post('/webhook', async (c) => {
   const accepted: IgAccount[] = [];
   for (const entry of body.entry) {
     const account = pickAccountForEntry(accounts, entry.id);
-    if (!account || account.ig_user_id !== entry.id || (account.app_secret || c.env.IG_APP_SECRET) !== matchedSecret) continue;
+    if (!account || account.ig_user_id !== entry.id || ((await readAppSecret(account, c.env)) || c.env.IG_APP_SECRET) !== matchedSecret) continue;
     const events = [
       ...(entry.messaging ?? []).map((value) => ({ kind: 'messaging', value })),
       ...(entry.standby ?? []).map((value) => ({ kind: 'standby', value })),
@@ -128,6 +157,7 @@ webhook.post('/webhook', async (c) => {
     c.executionCtx.waitUntil(recordWebhookReceived(db, account.id).catch(() => {}));
     accepted.push(account);
   }
+  if (accepted.length) c.executionCtx.waitUntil(recordSignatureSuccess(db, accepted.map((a) => a.id)).catch(() => {}));
   if (accepted.length && c.env.TENANT_SCHEDULER) await armScheduler(c.env);
   c.executionCtx.waitUntil((async () => {
     for (const account of accepted) {
@@ -137,22 +167,66 @@ webhook.post('/webhook', async (c) => {
         const current = await getIgAccountById(db, account.id);
         if (!current || !current.is_active) continue;
         const client = await getAccountClient(c.env, db, current);
-        await processQueuedWebhooks(db, client, current, c.env.WORKER_URL);
+        await processQueuedWebhooks(db, client, current, c.env.WORKER_URL, c.env);
       } finally { await endActivity(db, activity); }
     }
   })());
   return c.json({ status: 'ok' }, 200);
 });
 
-export async function processQueuedWebhooks(db: D1Database, client: InstagramClient, account: IgAccount, workerUrl?: string): Promise<void> {
+export async function processQueuedWebhooks(db: D1Database, client: InstagramClient, account: IgAccount, workerUrl?: string, env?: CredentialEnv): Promise<void> {
+  // Operator stop switch: leave events pending, they resume after unpausing.
+  if (await isOutboundPaused(db)) return;
   await drainWebhookEvents(db, account.id, async (event) => {
     const value = JSON.parse(event.payload);
-    const ref = toIgAccountRef(account);
+    const ref = toIgAccountRef(account, env);
     if (event.kind === 'messaging' || event.kind === 'standby') await handleMessagingEvent(db, client, value, workerUrl, ref, account.id, event.kind === 'standby');
     else if (event.kind === 'comments') await handleCommentEvent(db, client, value, account.ig_user_id, workerUrl, ref, account.id);
     else if (event.kind === 'mentions') await handleMentionEvent(db, client, value, ref, account.id);
+    // B-15: live comments look like ordinary comment payloads — reuse that
+    // pipeline (gate → rules → private reply). Requires the live_comments
+    // app subscription and Advanced Access (要実機).
+    else if (event.kind === 'live_comments') await handleCommentEvent(db, client, value, account.ig_user_id, workerUrl, ref, account.id);
+    // B-20: ingest-only metrics events (never ack-less, never a DM path).
+    else if (event.kind === 'message_reactions') await handleReactionEvent(db, client, value, ref, account.id);
+    else if (event.kind === 'story_insights') await recordStoryInsights(db, account.id, value);
+    // Anything else stays queued with kind recorded; add handlers here.
   });
   await processCommentRuleJobs(db, client, account.id);
+}
+
+/**
+ * B-20: message_reactions ingestion. Only meaningful when a sender id is
+ * present; recorded as an engagement log so scoring/reporting can use it
+ * later. Reactions never open the 24h window and never trigger a send.
+ */
+async function handleReactionEvent(
+  db: D1Database,
+  _client: InstagramClient,
+  value: { reaction?: { mid?: string; action?: string; reaction?: string; emoji?: string }; from?: { id?: string } },
+  igAccount?: IgAccountRef,
+  accountId?: string,
+): Promise<void> {
+  const senderId = value.from?.id ?? (value as { sender?: { id?: string } }).sender?.id;
+  if (!senderId) return;
+  const follower = await getFriendByIgsid(db, senderId);
+  if (!follower) return;
+  await forwardLinkedInstagramEngagement(db, {
+    followerId: follower.id,
+    eventType: 'instagram_message_reacted',
+    sourceEventId: `${accountId ?? 'default'}:${value.reaction?.mid ?? 'reaction'}`,
+    subjectKey: accountId ?? 'default',
+    metadata: { accountId: accountId ?? null, action: value.reaction?.action ?? null, reaction: value.reaction?.reaction ?? value.reaction?.emoji ?? null },
+  });
+}
+
+/** B-20: story_insights change values — keep the latest snapshot per account. */
+export async function recordStoryInsights(db: D1Database, accountId: string, value: unknown): Promise<void> {
+  await db.prepare(
+    `INSERT INTO integration_settings (key, value) VALUES (?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+       updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', datetime('now'))`,
+  ).bind(`health:story_insights:${accountId}`, JSON.stringify({ receivedAt: new Date().toISOString(), value })).run().catch(() => {});
 }
 
 export async function getOrRefreshFollower(db: D1Database, client: InstagramClient, igsid: string, accountId?: string, username?: string) {
@@ -205,17 +279,114 @@ export async function handleMessagingEvent(
   }
   if (accountId) await resumeCommentJobs(db,follower.id,accountId);
 
-  if (event.message?.text) {
-    const incomingText = event.message.text;
+  // Operator stop switch (U22): inbound bookkeeping above still runs, but no
+  // automated send below happens while paused. Queue processors also skip
+  // their drains, so pending deliveries resume after unpausing.
+  const paused = await isOutboundPaused(db);
 
-    // Log incoming message
+  const inboundId = event.message?.mid ?? event.postback?.mid;
+  if (inboundId) {
+    await forwardLinkedInstagramEngagement(db, {
+      followerId: follower.id,
+      eventType: 'instagram_dm_received',
+      sourceEventId: `${accountId ?? 'default'}:${inboundId}`,
+      subjectKey: accountId ?? 'default',
+      metadata: {
+        accountId: accountId ?? null,
+        kind: event.postback ? 'postback' : event.message?.attachments?.length ? 'attachment' : 'text',
+      },
+    });
+  }
+
+  // Story reply (GAP#8): detected independently of the text/quick-reply
+  // handling, so an attachment-only story reply still gets its log entry and
+  // mileage event. Uses the story id as the subject so LINE-side scoring can
+  // see which story produced the reply.
+  const story = event.message?.reply_to?.story ?? null;
+  if (story) {
+    // messages_log.trigger_source has a CHECK constraint (additive-only
+    // migration policy), so the story-reply kind lives in the body JSON.
     await db
       .prepare(
         `INSERT INTO messages_log (follower_id, direction, message_type, body, trigger_source)
          VALUES (?, 'in', 'text', ?, NULL)`,
       )
-      .bind(follower.id, JSON.stringify({ text: incomingText }))
+      .bind(follower.id, JSON.stringify({ text: event.message?.text ?? '', kind: 'story_reply', story }))
       .run();
+    await forwardLinkedInstagramEngagement(db, {
+      followerId: follower.id,
+      eventType: 'instagram_story_replied',
+      sourceEventId: `${accountId ?? 'default'}:story:${event.message?.mid ?? senderId}`,
+      subjectKey: story.id ?? story.url ?? null,
+      metadata: { accountId: accountId ?? null, storyUrl: story.url ?? null, text: event.message?.text ?? '' },
+    });
+  }
+
+  // Quick replies arrive as the button label in `text` plus the machine
+  // payload in `message.quick_reply.payload` (GAP#1b). Branch on the
+  // payload so selections route through gates/scenarios like keywords.
+  const quickPayload = event.message?.quick_reply?.payload;
+  const incomingText = quickPayload ?? event.message?.text ?? '';
+
+  // B-16: messaging_referral — ig.me/m/xxx?ref=… (and ad) entry points.
+  // The ref lands on the follower as metadata.ref (source tag), is logged
+  // like any inbound, is attached to the mileage event, and can trigger a
+  // scenario whose dm_keyword matches the ref value.
+  if (event.referral && typeof event.referral.ref === 'string') {
+    const ref = event.referral.ref.slice(0, 256);
+    try {
+      await db.prepare(`UPDATE followers SET metadata = json_set(COALESCE(metadata,'{}'), '$.ref', ?, '$.ref_source', ?, '$.ref_received_at', ?) WHERE id = ?`)
+        .bind(ref, event.referral.source ?? null, new Date().toISOString(), follower.id).run();
+    } catch { /* metadata is best-effort */ }
+    await db.prepare(`INSERT INTO messages_log (follower_id, direction, message_type, body, trigger_source) VALUES (?, 'in', 'text', ?, NULL)`)
+      .bind(follower.id, JSON.stringify({ text: '', kind: 'messaging_referral', ref, source: event.referral.source ?? null })).run();
+    await forwardLinkedInstagramEngagement(db, {
+      followerId: follower.id,
+      eventType: 'instagram_referral_received',
+      sourceEventId: `${accountId ?? 'default'}:ref:${ref}`,
+      subjectKey: ref,
+      metadata: { accountId: accountId ?? null, ref, source: event.referral.source ?? null },
+    });
+    if (!paused && ref) {
+      const scenarios = await getScenarios(db, { accountId });
+      for (const scenario of scenarios) {
+        if (scenario.trigger_type === 'dm_keyword' && scenario.is_active && scenario.trigger_keyword && ref.includes(scenario.trigger_keyword)) {
+          const existing = await db.prepare(`SELECT id FROM follower_scenarios WHERE follower_id = ? AND scenario_id = ?`).bind(follower.id, scenario.id).first<{ id: string }>();
+          if (!existing) {
+            const friendScenario = await enrollFriendInScenario(db, follower.id, scenario.id);
+            const steps = await getScenarioSteps(db, scenario.id);
+            const firstStep = steps[0];
+            if (firstStep && firstStep.delay_minutes === 0 && friendScenario.status === 'active') {
+              await processSingleDelivery(db, igClient, { ...friendScenario, id: String(friendScenario.id), follower_id: String(friendScenario.follower_id), scenario_id: String(friendScenario.scenario_id) }, workerUrl, true);
+            }
+          }
+          break;
+        }
+      }
+    }
+    return;
+  }
+
+  if (incomingText) {
+    if (!story) {
+      // Log incoming message (story replies are logged above).
+      await db
+        .prepare(
+          `INSERT INTO messages_log (follower_id, direction, message_type, body, trigger_source)
+           VALUES (?, 'in', ?, ?, NULL)`,
+        )
+        .bind(
+          follower.id,
+          quickPayload ? 'quick_reply' : 'text',
+          JSON.stringify(quickPayload ? { text: event.message?.text ?? '', payload: quickPayload } : { text: incomingText }),
+        )
+        .run();
+    }
+
+    // Operator stop switch (U22): inbound bookkeeping above still runs, but no
+    // automated send below happens while paused. Queue processors also skip
+    // their drains, so pending deliveries resume after unpausing.
+    if (paused) return;
 
     // Check LINE Harness UUID linkage token
     if (incomingText.startsWith('CONNECT:')) {
@@ -236,7 +407,7 @@ export async function handleMessagingEvent(
             .bind(uid, follower.id)
             .run();
 
-          await igClient.sendText(senderId, '✅ LINE連携が完了しました！LINEとInstagramのアカウントが紐づけられました。');
+          if (!paused) await igClient.sendText(senderId, '✅ LINE連携が完了しました！LINEとInstagramのアカウントが紐づけられました。');
 
           await db
             .prepare(
@@ -247,7 +418,7 @@ export async function handleMessagingEvent(
             .run();
         }
       } else {
-        await igClient.sendText(senderId, '❌ 無効な連携コードです。LINEから再度リンクを取得してください。');
+        if (!paused) await igClient.sendText(senderId, '❌ 無効な連携コードです。LINEから再度リンクを取得してください。');
       }
       return; // Don't process further
     }
@@ -299,10 +470,12 @@ export async function handleMessagingEvent(
         }
       }
     }
-
+  } else if (story) {
+    // Attachment-only story reply: logged and forwarded above, nothing to branch.
+    return;
   }
 
-  if (event.message && !event.message.text) {
+  if (event.message && !event.message.text && !event.message.quick_reply && !event.message.reply_to?.story) {
     await logMessage(db, { followerId: follower.id, direction: 'in', messageType: 'text', body: JSON.stringify({ text: '[attachment]' }), triggerSource: null });
     if (accountId && await resumeCommentGate(db, igClient, { id: follower.id, igsid: senderId }, accountId, igAccount)) return;
   }
@@ -312,7 +485,7 @@ export async function handleMessagingEvent(
   }
 
   // Handle postback events
-  if (event.postback) {
+  if (event.postback && !paused) {
     const payload = parsePostbackPayload(event.postback.payload ?? '');
     if (payload.kind === 'check_follow') {
       try {
@@ -366,6 +539,21 @@ async function handleCommentEvent(
   const follower = (await getFriendByIgsid(db,senderId)) ?? await upsertFriend(db,{ igsid:senderId,username:value.from.username,accountId });
   if (accountId && follower.account_id !== accountId) throw new Error('Follower account mismatch');
 
+  await forwardLinkedInstagramEngagement(db, {
+    followerId: follower.id,
+    eventType: 'instagram_comment_created',
+    sourceEventId: `${accountId ?? 'default'}:${value.id}`,
+    subjectKey: mediaId,
+    metadata: { accountId: accountId ?? null, mediaId },
+  });
+
+  // B-18: NG-word / spam auto-hide (before gates and rules).
+  if (accountId && await hideCommentIfModerated(db, igClient, accountId, value)) return;
+
+  // Operator stop switch: skip gate triggers and comment rules while paused.
+  // Inbound engagement forwarding above still runs so LINE mileage is kept.
+  if (await isOutboundPaused(db)) return;
+
   // Engagement gate trigger — runs FIRST so a configured gate takes precedence
   // over the legacy comment-rule flow. If a gate fires, we skip the rule loop
   // and the gate-triggered scenarios below to avoid double DMs.
@@ -398,6 +586,8 @@ async function handleCommentEvent(
         response_type: string;
         response_body: string;
         delay_seconds: number;
+        reply_text?: string | null;
+        reply_mode?: string | null;
       }> }
     : await db
         .prepare(
@@ -422,6 +612,8 @@ async function handleCommentEvent(
           response_type: string;
           response_body: string;
           delay_seconds: number;
+          reply_text?: string | null;
+          reply_mode?: string | null;
         }>();
 
   for (const rule of commentRules.results) {
@@ -451,11 +643,11 @@ async function handleCommentEvent(
         .replace(/\{\{igsid\}\}/g, senderId)
         .replace(/\{\{username\}\}/g, value.from.username)
         .replace(/\{\{follower_id\}\}/g, String(follower.id));
-      const replyText = (rule as { reply_text?: string }).reply_text?.replace('{{username}}', value.from.username)
-        ?? `@${value.from.username} コメントありがとう！📩 DMを送りました！`;
+      const replyText = commentRulePublicReply(rule.reply_text, value.from.username);
       await enqueueCommentRuleJob(db, {
         accountId, ruleId: rule.id, commentId: value.id, followerId: follower.id,
         messageType: rule.response_type, body: expandedBody, replyText, delaySeconds: rule.delay_seconds, mediaId, commentCreatedAt: value.created_time, isLive: value.media.media_product_type === 'LIVE',
+        replyMode: normalizeReplyMode(rule.reply_mode),
       });
 
       break; // Only send first matching rule
@@ -490,7 +682,17 @@ async function handleMentionEvent(
   value: { media_id?: string; comment_id?: string; mentioned_user_id?: string },
   igAccount?: IgAccountRef,
   accountId?: string,
+  sourceEventId?: string,
 ): Promise<void> {
+  // B-14: a comments/caption mention carries {media_id, comment_id} and no
+  // sender. The content lives in the mentioned_comment / mentioned_media
+  // node; fetch it, record it, and run comment rules with a public mention
+  // reply. Story mentions (DM attachment path) keep the DM flow below.
+  if (value.comment_id || (value.media_id && !value.mentioned_user_id)) {
+    await handleMentionContentEvent(db, igClient, value, igAccount, accountId, sourceEventId);
+    return;
+  }
+
   // When someone mentions us in their story, send them a DM
   const mentionerId = (value as any).from?.id ?? (value as any).mentioned_user_id;
   if (!mentionerId) return;
@@ -506,8 +708,21 @@ async function handleMentionEvent(
     accountId,
   });
 
+  // Engagement forwarding runs regardless of DM eligibility — a caption/media
+  // mention still counts as an engagement even when messaging isn't eligible.
+  await forwardLinkedInstagramEngagement(db, {
+    followerId: follower.id,
+    eventType: 'instagram_story_mentioned',
+    sourceEventId: sourceEventId ?? `${accountId ?? 'default'}:${mentionerId}:${value.media_id ?? 'mention'}`,
+    subjectKey: value.media_id ?? accountId ?? 'default',
+    metadata: { accountId: accountId ?? null, mediaId: value.media_id ?? null },
+  });
+
   // A caption/media mention is not itself an inbound DM.
   if (await messagingEligibility(db,follower.id,accountId) !== 'eligible') return;
+
+  // Operator stop switch: skip automated sends while paused.
+  if (await isOutboundPaused(db)) return;
 
   // Engagement gate trigger (story_mention) — fires before the legacy thank-you DM
   // so a configured campaign takes precedence over the hard-coded reply.
@@ -541,4 +756,100 @@ async function handleMentionEvent(
   }
 }
 
+/**
+ * B-14: comments/caption mention ingestion. The webhook only gives
+ * {media_id, comment_id}; the sender never comes with the event, so the
+ * content is read from the mentioned node. Everything is recorded in
+ * mention_events (additive migration), matched against comment rules, and
+ * answered with a public reply via POST /{ig-user-id}/mentions. Mentions do
+ * NOT open the 24h DM window, so no DM is attempted.
+ */
+async function handleMentionContentEvent(
+  db: D1Database,
+  igClient: InstagramClient,
+  value: { media_id?: string; comment_id?: string },
+  igAccount?: IgAccountRef,
+  accountId?: string,
+  sourceEventId?: string,
+): Promise<void> {
+  const commentId = value.comment_id ?? null;
+  const mediaId = value.media_id ?? null;
+  const kind = commentId ? 'comment' : 'media';
+  let text: string | null = null;
+  let username: string | null = null;
+  let contentMediaId: string | null = mediaId;
+  try {
+    if (commentId) {
+      const comment = await igClient.getMentionedComment(commentId);
+      text = comment.text ?? null;
+      username = comment.username ?? null;
+      contentMediaId = comment.media?.id ?? mediaId;
+    } else if (mediaId) {
+      const media = await igClient.getMentionedMedia(mediaId);
+      text = media.caption ?? null;
+      username = media.username ?? null;
+    }
+  } catch (error) {
+    console.warn('[webhook] mention content fetch failed:', error instanceof Error ? error.name : 'unknown');
+  }
+
+  // Record (mention_events, additive migration 0026).
+  const record = await db.prepare(
+    `INSERT INTO mention_events (account_id, kind, comment_id, media_id, username, text)
+     VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
+  ).bind(accountId ?? 'default', kind, commentId, contentMediaId, username, text).first<{ id: number }>().catch(() => null);
+
+  // Operator stop switch: record but never auto-reply while paused.
+  if (await isOutboundPaused(db)) return;
+
+  // Comment rules (media filter + keyword) — same precedence as comments.
+  if (!accountId) return;
+  const rules = await db.prepare(
+    `SELECT * FROM comment_rules WHERE is_active = 1 AND account_id = ?
+     ORDER BY CASE match_type WHEN 'any_comment' THEN 1 ELSE 0 END ASC,
+              CASE WHEN media_id IS NULL THEN 1 ELSE 0 END ASC,
+              created_at ASC`,
+  ).bind(accountId).all<{
+    id: string; keyword: string; match_type: string; media_id: string | null; response_type: string; response_body: string; reply_text?: string | null;
+  }>();
+  const mentionText = text ?? '';
+  for (const rule of rules.results) {
+    if (rule.media_id && rule.media_id !== contentMediaId) continue;
+    let isMatch = false;
+    if (rule.match_type === 'any_comment') isMatch = true;
+    else if (rule.match_type === 'exact') isMatch = mentionText === rule.keyword;
+    else if (rule.match_type === 'contains') isMatch = mentionText.toLowerCase().includes(rule.keyword.toLowerCase());
+    else if (rule.match_type === 'regex') { try { isMatch = new RegExp(rule.keyword, 'i').test(mentionText); } catch { isMatch = false; } }
+    if (!isMatch) continue;
+
+    // Codex review: rule.response_body is a DM payload (JSON) — never send it
+    // publicly. The public mention reply uses only the operator's reply_text.
+    const replyText = rule.reply_text ? commentRulePublicReply(rule.reply_text, username ?? '') : null;
+    const message = (replyText ?? `${username ? `@${username} ` : ''}メンションありがとうございます！`);
+    try {
+      // Public mention reply: POST /{ig-user-id}/mentions with comment_id
+      // when available; caption mentions reply on the media itself.
+      await igClient.sendMentionReply(message.slice(0, 1000), commentId ?? undefined, commentId ? undefined : (contentMediaId ?? undefined));
+      await db.prepare('UPDATE mention_events SET replied = 1, replied_at = ? WHERE id = ?').bind(new Date().toISOString(), record?.id ?? 0).run().catch(() => {});
+    } catch (error) {
+      console.warn('[webhook] mention reply failed:', error instanceof Error ? error.name : 'unknown');
+    }
+    break; // first matching rule only, same as comment events
+  }
+  void igAccount;
+  void sourceEventId;
+}
+
 export { webhook };
+
+export const DEFAULT_COMMENT_RULE_REPLY = '@{{username}} コメントありがとう！📩 DMを送りました！';
+
+/**
+ * Public reply text for a comment rule, separate from the DM body.
+ * NULL keeps the historical default text, '' disables the public reply.
+ */
+export function commentRulePublicReply(template: string | null | undefined, username: string): string | null {
+  const text = template === null || template === undefined ? DEFAULT_COMMENT_RULE_REPLY : template;
+  if (!text.trim()) return null;
+  return text.replace(/\{\{\s*username\s*\}\}/g, username);
+}

@@ -19,6 +19,8 @@ export interface MessagingEvent {
   timestamp: number;
   message?: IncomingMessage;
   postback?: Postback;
+  /** B-16: messaging_referral — ig.me entry point with the ref tag. */
+  referral?: { source?: string; type?: string; ref?: string };
 }
 
 export interface IncomingMessage {
@@ -26,6 +28,8 @@ export interface IncomingMessage {
   text?: string;
   attachments?: Attachment[];
   quick_reply?: { payload: string };
+  /** Story reply: the inbound message replies to one of our stories (GAP#8). */
+  reply_to?: { story?: { url?: string; id?: string } };
   is_echo?: boolean;
 }
 
@@ -219,6 +223,10 @@ export interface CreateContainerParams {
   caption?: string;
   children?: string[];
   isCarouselItem?: boolean;
+  /** REELS only. Public cover image URL; takes precedence over thumbOffset. */
+  coverUrl?: string;
+  /** REELS only. Cover frame position in milliseconds, including 0. */
+  thumbOffset?: number;
 }
 
 export interface ContainerStatus {

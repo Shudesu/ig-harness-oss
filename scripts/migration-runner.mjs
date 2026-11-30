@@ -21,6 +21,13 @@ export async function planLegacyMigration(name, sql, query) {
   if (name === '0016_messages_log_gate_source.sql' && (await tableSql(query, 'messages_log')).includes("'gate'")) return [];
   const planned = [];
   for (let statement of splitSql(sql)) {
+    // 0013 intentionally removed this index to retain repeat deliveries. An
+    // untracked DB may already contain those valid repeats; never recreate an
+    // obsolete constraint while adopting its historical migration ledger.
+    if (name === '0001_engagement_gates.sql' && /^CREATE UNIQUE INDEX IF NOT EXISTS uq_gate_deliveries_gate_follower\b/i.test(statement)) {
+      const columns = await query('PRAGMA table_info(engagement_gates)');
+      if (columns.some(column => column.name === 'allow_repeat')) continue;
+    }
     const add = statement.match(/^ALTER TABLE (\w+) ADD COLUMN (\w+) (\w+)/i);
     if (add) {
       const columns = await query(`PRAGMA table_info(${add[1]})`);
@@ -133,6 +140,7 @@ export async function verifyLatestSchema(query) {
     broadcast_runs: ['broadcast_id','started_at'],
     broadcast_recipients: ['broadcast_id','follower_id','status'],
     webhook_events: ['account_id','event_key','subject_id','status'],
+    rate_limit_buckets: ['bucket_key','hits','expires_at'],
     comment_rule_jobs: ['id','account_id','follower_id','status'],
     data_deletion_requests: ['code','request_hash','status'],
     tracked_links: ['destination_url','ref_code','tag_id','scenario_id','is_active','updated_at'],
