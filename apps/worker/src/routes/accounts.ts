@@ -53,7 +53,7 @@ function serializeAccount(row: IgAccount) {
  * Run the webhook-subscription + permission check and persist it. Never
  * throws: a failed check must not undo an account that was saved.
  */
-async function runConnectionCheck(env: Env['Bindings'], account: IgAccount, subscribe: boolean): Promise<ConnectionReport | null> {
+export async function runConnectionCheck(env: Env['Bindings'], account: IgAccount, subscribe: boolean): Promise<ConnectionReport | null> {
   try {
     const client = await getAccountClient(env, env.DB, account, { forHealthProbe: true, skipTokenRefresh: true });
     const report = await checkAccountConnection(client, { subscribe });

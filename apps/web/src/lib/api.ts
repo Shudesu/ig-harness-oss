@@ -58,7 +58,7 @@ let currentAccountId: string | null = null
 export function setApiAccountId(id: string | null) { currentAccountId = id }
 
 // Shared resources are account-agnostic; everything else gets ?account_id=.
-const ACCOUNT_AGNOSTIC = ['/api/auth', '/api/accounts', '/api/staff', '/api/images', '/api/line-connections', '/api/integrations', '/api/health']
+const ACCOUNT_AGNOSTIC = ['/api/auth', '/api/accounts', '/api/cloud-connect', '/api/staff', '/api/images', '/api/line-connections', '/api/integrations', '/api/health']
 
 function withAccount(path: string): string {
   if (!currentAccountId) return path
@@ -1037,5 +1037,38 @@ export const api = {
       fetchApi<ApiResponse<{ id: string; name: string; role: string }>>('/api/staff/me'),
     list: () =>
       fetchApi<ApiResponse<StaffMember[]>>('/api/staff'),
+  },
+}
+
+// ── Cloud login connect (「Instagramでログイン」) ──
+
+export interface CloudConnectStatus {
+  available: boolean
+  state: 'none' | 'connected' | 'reconnect_required'
+  connectUrl: string | null
+  account: { id: string; igUserId: string; username: string | null; expiresAt: number | null; syncedAt: number } | null
+  reason: string | null
+  autoSync: boolean
+}
+
+export interface CloudConnectSyncResult {
+  result: 'connected' | 'not_connected' | 'unauthorized' | 'rejected' | 'error' | 'not_configured'
+  message?: string
+  created?: boolean
+}
+
+export const cloudConnectApi = {
+  status: async (returnUrl: string): Promise<CloudConnectStatus> => {
+    const res = await fetchApi<ApiResponse<CloudConnectStatus>>(`/api/cloud-connect/status?return=${encodeURIComponent(returnUrl)}`)
+    return res.data as CloudConnectStatus
+  },
+  /** Never throws for expected outcomes (未接続・拒否など): they come back as `result`. */
+  sync: async (): Promise<CloudConnectSyncResult> => {
+    try {
+      const res = await fetchApi<ApiResponse<CloudConnectSyncResult>>('/api/cloud-connect/sync', { method: 'POST' })
+      return res.data as CloudConnectSyncResult
+    } catch (err) {
+      return { result: 'error', message: err instanceof Error ? err.message.replace(/^API error:? ?\d*:? ?/, '') : '同期に失敗しました' }
+    }
   },
 }
