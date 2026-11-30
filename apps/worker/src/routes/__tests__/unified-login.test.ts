@@ -95,7 +95,7 @@ it('asks for the IG user id when Pages reveal none or several IG accounts, witho
   const f = await fixture(); try {
     vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => json({ data: [] })));
     const none = await f.request('/api/accounts', 'POST', { accessToken: 'EAAx' });
-    expect(none.status).toBe(400); expect((await none.json() as any).error).toContain('Instagram user ID');
+    expect(none.status).toBe(400); expect((await none.json() as any).error).toContain('IG User ID');
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json({ data: [{ id: '201' }, { id: '202' }] })));
     const many = await f.request('/api/accounts', 'POST', { accessToken: 'EAAx' });
     expect(many.status).toBe(400); expect((await many.json() as any).error).toContain('201, 202');
