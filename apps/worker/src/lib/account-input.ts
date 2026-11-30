@@ -11,9 +11,8 @@
 /** Strip whitespace/newlines, wrapping quotes and a "Bearer " prefix from a pasted token. */
 export function normalizeAccessToken(value: unknown): unknown {
   if (typeof value !== 'string') return value;
-  let token = value.trim().replace(/^bearer\s+/i, '').trim();
-  token = token.replace(/^["'`“”‘’]+|["'`“”‘’]+$/g, '').trim();
-  return token.replace(/\s+/g, '');
+  const unwrap = (token: string) => token.trim().replace(/^["'`“”‘’]+|["'`“”‘’]+$/g, '').trim();
+  return unwrap(unwrap(value).replace(/^bearer\s+/i, '')).replace(/\s+/g, '');
 }
 
 /** Full-width digits to ASCII, drop spaces; blank becomes undefined (= auto-detect). */
@@ -54,10 +53,10 @@ export function tokenValidationMessage(code: number | undefined, status: number 
 export const META_UNREACHABLE_MESSAGE = 'Instagram（Meta）に接続できませんでした。少し待ってからもう一度お試しください。アカウントは保存されていません。';
 
 /** Translate the validator's known English errors; unknown messages pass through. */
-export function translateValidationError(message: string): string {
+export function translateValidationError(message: string, replace = false): string {
   if (message.startsWith('No Instagram professional account was found')) return 'このトークンから Instagram プロアカウントが見つかりませんでした。IG User ID（数字）を入力するか、Instagram ビジネスアカウントとの紐付けを確認してください。';
   if (message.startsWith('This token can see')) return `このトークンは複数の Instagram アカウントを参照できます。接続したいアカウントの IG User ID（数字）を入力してください。（${message.split(': ').slice(1).join(': ')}）`;
-  if (message === 'Token belongs to a different Instagram user_id') return 'このトークンは、入力した IG User ID とは別のアカウントのものです。IG User ID を空欄にするか、正しいIDに直してください。';
+  if (message === 'Token belongs to a different Instagram user_id') return replace ? '更新するアカウントのアクセストークンを貼り付けてください。既存の資格情報はそのまま保持されています。' : 'このトークンは、入力した IG User ID とは別のアカウントのものです。IG User ID を空欄にするか、正しいIDに直してください。';
   if (message.startsWith('Instagram App Secret is required')) return 'App Secret が必要です。「別 Meta App を使う場合」に App Secret を入力してください。';
   if (message.startsWith('Instagram Login token did not return') || message.startsWith('Facebook Login token could not read')) return 'トークンからアカウント情報（ID・ユーザー名）を取得できませんでした。トークンの種類（Instagram ログイン / 統合ログイン）と権限を確認してください。';
   if (message.startsWith('The linked Facebook Page did not return')) return '紐付いた Facebook ページのアクセストークンを取得できませんでした。pages_show_list / pages_manage_metadata 権限と、ページの管理権限を確認してください。';

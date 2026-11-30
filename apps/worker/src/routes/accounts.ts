@@ -172,12 +172,13 @@ accounts.patch('/api/accounts/:id', requireRole('owner'), async (c) => {
     if (body.connectionType !== undefined && body.accessToken === undefined) return c.json({ success:false,error:'connectionType can only change together with a new accessToken' },400);
     if (body.accessToken !== undefined) {
       body.accessToken = normalizeAccessToken(body.accessToken) as string;
-      if (typeof body.accessToken !== 'string' || !body.accessToken || body.accessToken.length>8192) return c.json({ success:false,error:'accessToken must not be empty. ' + TOKEN_REQUIRED_MESSAGE },400);
+      if (typeof body.accessToken !== 'string' || !body.accessToken) return c.json({ success:false,error:TOKEN_REQUIRED_MESSAGE },400);
+      if (body.accessToken.length > 8192) return c.json({ success:false,error:TOKEN_TOO_LONG_MESSAGE },400);
       // Explicit choice, then the new token's prefix, then the account's current type.
       try { connectionType = body.connectionType !== undefined ? resolveConnectionType(body.accessToken,body.connectionType) : detectTokenConnectionType(body.accessToken) ?? accountConnectionType(existing); }
       catch (error) { return c.json({ success:false,error:(error as Error).message },400); }
       try { verified=await validateIgAccount(c.env,body.accessToken,existing.ig_user_id,body.appSecret ?? await readAppSecret(existing, c.env),{ connectionType }); verifiedUsername=verified.username; }
-      catch (error) { return c.json({ success:false,error:error instanceof InstagramApiError ? tokenValidationMessage(error.code, error.status, connectionType, true) : error instanceof InstagramTransportError ? 'Instagram（Meta）に接続できませんでした。少し待ってからもう一度お試しください。既存の資格情報はそのまま保持されています。' : translateValidationError((error as Error).message) },error instanceof InstagramTransportError?502:400); }
+      catch (error) { return c.json({ success:false,error:error instanceof InstagramApiError ? tokenValidationMessage(error.code, error.status, connectionType, true) : error instanceof InstagramTransportError ? 'Instagram（Meta）に接続できませんでした。少し待ってからもう一度お試しください。既存の資格情報はそのまま保持されています。' : translateValidationError((error as Error).message, true) },error instanceof InstagramTransportError?502:400); }
     }
     const updated = await updateIgAccount(c.env.DB, id, {
       username: verifiedUsername,

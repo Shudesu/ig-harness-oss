@@ -18,7 +18,9 @@ finally {
 it('rejects a token for another user_id and preserves credentials on failed replacement', async () => { const f = await fixture(); try {
     vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => new Response('{"user_id":"999","username":"someone"}')));
     expect((await f.request('/api/accounts', 'POST', { igUserId: '222', accessToken: 'wrong-account' })).status).toBe(400);
-    expect((await f.request('/api/accounts/a', 'PATCH', { accessToken: 'wrong-account' })).status).toBe(400);
+    const replacement = await f.request('/api/accounts/a', 'PATCH', { accessToken: 'wrong-account' });
+    expect(replacement.status).toBe(400);
+    expect((await replacement.json() as any).error).toContain('更新するアカウント');
     expect(f.sqlite.prepare("SELECT access_token FROM ig_accounts WHERE id='a'").get()?.access_token).toBe('test');
 }
 finally {
@@ -73,10 +75,10 @@ it('explains a non-numeric IG User ID in Japanese instead of an opaque 400', asy
 finally {
     f.sqlite.close();
 } });
-it('cleans a pasted token (newline, quotes, Bearer) and a blank/full-width user id before validating', async () => { const f = await fixture(); try {
+it.each(['  Bearer "IGAAabc def"\n', '  "Bearer IGAAabc def"\n'])('cleans a pasted token %s and a full-width user id before validating', async (accessToken) => { const f = await fixture(); try {
     const fetchMock = vi.fn().mockResolvedValue(new Response('{"user_id":"222","username":"verified_user"}'));
     vi.stubGlobal('fetch', fetchMock);
-    const response = await f.request('/api/accounts', 'POST', { igUserId: '  ', accessToken: '  Bearer "IGAAabc def"\n' });
+    const response = await f.request('/api/accounts', 'POST', { igUserId: ' ２２２ ', accessToken });
     expect(response.status).toBe(201);
     expect(String(fetchMock.mock.calls[0]?.[0])).not.toMatch(/Bearer|%20|IGAAabc%20/);
     expect(JSON.stringify(fetchMock.mock.calls[0])).toContain('IGAAabcdef');

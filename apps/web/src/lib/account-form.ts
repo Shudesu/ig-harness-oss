@@ -1,6 +1,7 @@
 /** Client-side tidy/validation for the "add Instagram account" form (mirrors the worker's normalisation). */
 export function cleanToken(value: string): string {
-  return value.trim().replace(/^bearer\s+/i, '').replace(/^["'`“”‘’]+|["'`“”‘’]+$/g, '').replace(/\s+/g, '')
+  const unwrap = (token: string) => token.trim().replace(/^["'`“”‘’]+|["'`“”‘’]+$/g, '').trim()
+  return unwrap(unwrap(value).replace(/^bearer\s+/i, '')).replace(/\s+/g, '')
 }
 
 export function cleanIgUserId(value: string): string {
