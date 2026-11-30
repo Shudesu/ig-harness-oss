@@ -1,5 +1,6 @@
 import { readAppSecret, type CredentialEnv } from './credential-crypto.js';
 import { createAppSecretProof, InstagramApiError } from '@ig-harness/ig-sdk';
+import { isCloudManagedAccount } from './cloud-connect.js';
 import { sealToken } from './token-crypto.js';
 import { accountConnectionType, updateIgAccountToken, type IgAccount } from '@ig-harness/db';
 
@@ -46,6 +47,8 @@ export async function refreshAccountTokenIfNeeded(
   if (account.token_expires_at && account.token_expires_at > now + REFRESH_WINDOW_SECONDS) {
     return { refreshed: false, reason: 'token still fresh' };
   }
+  // Cloud-managed tokens are renewed by Cloud's cron and re-pulled; refreshing here would fork the token.
+  if (await isCloudManagedAccount(db, account.id)) return { refreshed: false, reason: 'managed by cloud connect' };
   const attemptKey = `health:token_refresh_attempt:${account.id}`;
   const attempt = await db.prepare('SELECT value FROM integration_settings WHERE key=?').bind(attemptKey).first<{ value: string }>();
   if (attempt?.value && Number(attempt.value) > now - 3600) return { refreshed: false, reason: 'refresh cooldown' };

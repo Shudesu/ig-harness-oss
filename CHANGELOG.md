@@ -1,3 +1,10 @@
+## Unreleased — Cloud ログイン接続（T-727）
+
+- **「Instagramでログイン」（Cloud 経由 OAuth）**: 設定画面にボタンを追加。Instagram で「許可」するだけで接続され、Cloud が取得・長期化・更新したトークンをテナントが pull（`GET {CLOUD_CONNECT_URL}/api/tenant/connect/ig`）して、手入力と同じ検証・暗号化・upsert 経路で保存する。`GET /api/cloud-connect/status` / `POST /api/cloud-connect/sync`（owner）。トークンは応答・ログに出さない。
+- 管理画面を開いた時点で「Cloud 設定あり・未接続（または更新期限接近）」なら自動で1回 pull。cron でも未接続は1時間ごと、接続済みは残り14日以内なら1日1回、残り24時間以内は15分ごとに再 pull。Cloud が `connected:false` / 401 を返したら `reconnect_required` として画面に「再接続」を表示。
+- Cloud 管理のアカウントは、このテナント側の IG トークン自動更新（`refresh_access_token`）を行わない（Cloud の cron が更新）。
+- 新しい任意の環境変数 `CLOUD_CONNECT_URL` / `CLOUD_CONNECT_TENANT_ID` / `PROVIDER_CONNECT_SECRET`（secret）/ `IG_OAUTH_START_URL`。3つが揃わなければ UI は出ず従来の手入力のみ。DB migration なし（`integration_settings` を使用）。
+
 ## Unreleased — onboarding-impl (2026-11-16)
 
 - **mentions を正しく処理（B-14）**: `mentions` フィールドを標準購読に追加。通知の中身は `{media_id, comment_id}` だけなので、`GET /{comment-id}` / `GET /{ig-user-id}/mentioned_media` で本文を取得し、`mention_events`（migration 0026, additive）に記録してからコメントルールに一致したら `POST /{ig-user-id}/mentions` で公開返信する。メンションは DM 窓を開かないため DM は送らない（要実機確認）。

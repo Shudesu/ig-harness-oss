@@ -16,6 +16,7 @@ import type { IgAccount } from '@ig-harness/db';
 import { requireRole } from '../middleware/role-guard.js';
 import { ensureDefaultAccount, getAccountClient } from '../lib/accounts.js';
 import { checkAccountConnection, loadConnectionReport, saveConnectionReport, type ConnectionReport } from '../lib/account-connection.js';
+import { releaseCloudManagement } from '../lib/cloud-connect.js';
 import { loadTokenDebug } from '../lib/token-debug.js';
 import { checkAppWebhook, fixAppWebhook } from '../lib/app-webhook.js';
 import { recordDeliveryFailure } from '../lib/delivery-failures.js';
@@ -53,7 +54,7 @@ function serializeAccount(row: IgAccount) {
  * Run the webhook-subscription + permission check and persist it. Never
  * throws: a failed check must not undo an account that was saved.
  */
-async function runConnectionCheck(env: Env['Bindings'], account: IgAccount, subscribe: boolean): Promise<ConnectionReport | null> {
+export async function runConnectionCheck(env: Env['Bindings'], account: IgAccount, subscribe: boolean): Promise<ConnectionReport | null> {
   try {
     const client = await getAccountClient(env, env.DB, account, { forHealthProbe: true, skipTokenRefresh: true });
     const report = await checkAccountConnection(client, { subscribe });
@@ -190,6 +191,7 @@ accounts.patch('/api/accounts/:id', requireRole('owner'), async (c) => {
     });
 
     if (body.accessToken !== undefined) {
+      await releaseCloudManagement(c.env.DB, id).catch(()=>{});
       await recordTokenValidity(c.env.DB,id,true).catch(()=>{});
       // B-04: a new token invalidates the stored debug_token inspection.
       await c.env.DB.prepare("DELETE FROM integration_settings WHERE key IN (?,?,?)").bind(`health:graph_backoff_until:${id}`,`health:token_refresh_attempt:${id}`,`health:token_debug:${id}`).run();

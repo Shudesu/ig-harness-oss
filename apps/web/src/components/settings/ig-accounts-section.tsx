@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import { accountsApi, type ConnectionReport, type IgAccountSummary } from '@/lib/api'
+import CloudLoginCard from '@/components/settings/cloud-login-card'
 import ConnectionReportView from '@/components/connection-report'
 import { useAccount } from '@/contexts/account-context'
 import { accountFormProblem, cleanIgUserId, cleanToken, friendlyApiMessage } from '@/lib/account-form'
@@ -207,6 +208,8 @@ export default function IgAccountsSection() {
           {notice}
         </div>
       )}
+
+      <CloudLoginCard isOwner={isOwner} onChanged={reloadAll} />
 
       {/* 一覧 */}
       {loading ? (
