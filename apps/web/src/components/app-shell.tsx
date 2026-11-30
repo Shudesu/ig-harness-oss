@@ -1,4 +1,5 @@
 'use client'
+import { useEffect } from 'react'
 import { usePathname } from 'next/navigation'
 import Sidebar from './layout/sidebar'
 import { AuthProvider, useAuthStatus } from '@/contexts/auth-context'
@@ -22,6 +23,15 @@ function ContentGate({ children }: { children: React.ReactNode }) {
 
 export default function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname()
+
+  // Cloud の「Instagramでログイン」は管理画面のルートに戻ってくる。接続の取り込みと
+  // 失敗理由の表示は設定画面のカードが担当するので、クエリを保ったまま転送する。
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('connect') === 'ig' && !(pathname ?? '').startsWith('/settings') && !(pathname ?? '').startsWith('/login')) {
+      window.location.replace(`/settings/${window.location.search}`)
+    }
+  }, [pathname])
 
   // trailingSlash: true in next.config makes usePathname return '/login/'
   if (pathname === '/login' || pathname === '/login/') {

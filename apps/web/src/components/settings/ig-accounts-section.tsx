@@ -2,8 +2,10 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import { accountsApi, type ConnectionReport, type IgAccountSummary } from '@/lib/api'
+import CloudLoginCard from '@/components/settings/cloud-login-card'
 import ConnectionReportView from '@/components/connection-report'
 import { useAccount } from '@/contexts/account-context'
+import { accountFormProblem, cleanIgUserId, cleanToken, friendlyApiMessage } from '@/lib/account-form'
 
 const ACCENT = '#E1306C'
 
@@ -87,13 +89,15 @@ export default function IgAccountsSection() {
 
   const handleAdd = async () => {
     if (!accessToken.trim()) return
-    setSaving(true)
     setError('')
     setAddResult(null)
+    const problem = accountFormProblem(igUserId, accessToken)
+    if (problem) { setError(problem); return }
+    setSaving(true)
     try {
       const created = await accountsApi.create({
-        igUserId: igUserId.trim() || undefined,
-        accessToken: accessToken.trim(),
+        igUserId: cleanIgUserId(igUserId) || undefined,
+        accessToken: cleanToken(accessToken),
         ...(appSecret.trim() ? { appSecret: appSecret.trim() } : {}),
         ...(verifyToken.trim() ? { verifyToken: verifyToken.trim() } : {}),
         subscribeWebhooks,
@@ -109,7 +113,7 @@ export default function IgAccountsSection() {
       setShowAppFields(false)
       await reloadAll()
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'アカウントの追加に失敗しました')
+      setError(err instanceof Error ? friendlyApiMessage(err.message) : 'アカウントの追加に失敗しました')
     } finally {
       setSaving(false)
     }
@@ -120,12 +124,12 @@ export default function IgAccountsSection() {
     setTokenSaving(true)
     setError('')
     try {
-      await accountsApi.update(account.id, { accessToken: tokenDraft.trim() })
+      await accountsApi.update(account.id, { accessToken: cleanToken(tokenDraft) })
       setTokenEditId(null)
       setTokenDraft('')
       await reloadAll()
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'トークンの更新に失敗しました')
+      setError(err instanceof Error ? friendlyApiMessage(err.message) : 'トークンの更新に失敗しました')
     } finally {
       setTokenSaving(false)
     }
@@ -204,6 +208,8 @@ export default function IgAccountsSection() {
           {notice}
         </div>
       )}
+
+      <CloudLoginCard isOwner={isOwner} onChanged={reloadAll} />
 
       {/* 一覧 */}
       {loading ? (
@@ -391,7 +397,7 @@ export default function IgAccountsSection() {
             <div className="grid grid-cols-1 gap-3">
               <div>
                 <label className="block text-xs font-medium text-kumo-subtle mb-1">
-                  IG User ID（任意・空欄なら自動取得。統合ログインでページが無い場合は入力）
+                  IG User ID（任意・数字のIDのみ。@ユーザー名ではありません。空欄なら自動取得）
                 </label>
                 <input
                   type="text"

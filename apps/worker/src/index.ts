@@ -9,6 +9,7 @@ import { scheduledWork } from './lib/scheduled-work.js';
 import { encryptLegacyAccountTokens } from './lib/token-crypto.js';
 import { armScheduler } from './lib/scheduler-client.js';
 export { TenantScheduler } from './tenant-scheduler.js';
+import { buildOpenApi, docsHtml } from './openapi.js';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { escapeHtml } from './lib/security.js';
@@ -44,6 +45,8 @@ import { richMessages } from './routes/rich-messages.js';
 import { integrations } from './routes/integrations.js';
 import { lineConnections } from './routes/line-connections.js';
 import { accounts } from './routes/accounts.js';
+import { cloudConnect } from './routes/cloud-connect.js';
+import { refreshCloudConnectIfDue } from './lib/cloud-connect.js';
 import { capabilities } from './routes/capabilities.js';
 import { mediaPosts } from './routes/media-posts.js';
 import { messengerProfile } from './routes/messenger-profile.js';
@@ -85,6 +88,11 @@ export type Env = {
     LINE_ADD_URL?: string;
     LINE_LIFF_ID?: string;
     LINE_HARNESS_LINK_SECRET?: string;
+    /** Cloud login connect (T-727). All three must be set for the feature to wake up. */
+    CLOUD_CONNECT_URL?: string;
+    CLOUD_CONNECT_TENANT_ID?: string;
+    PROVIDER_CONNECT_SECRET?: string;
+    IG_OAUTH_START_URL?: string;
   };
   Variables: {
     staff: { id: string; name: string; role: 'owner' | 'admin' | 'staff' };
@@ -164,6 +172,7 @@ app.route('/', richMessages);
 app.route('/', integrations);
 app.route('/', lineConnections);
 app.route('/', accounts);
+app.route('/', cloudConnect);
 app.route('/', capabilities);
 app.route('/', messengerProfile);
 app.route('/', mediaPosts);
@@ -270,6 +279,10 @@ app.get('/terms-of-service', (c) => {
 </body></html>`);
 });
 
+// Public route index (allowlisted in auth/rate-limit). Registered before the 404 fallback so they no longer 404.
+app.get('/openapi.json', (c) => c.json(buildOpenApi(app.routes)));
+app.get('/docs', (c) => c.html(docsHtml()));
+
 // 404 fallback — API paths return JSON 404, everything else serves from static assets (admin)
 export async function handleNotFound(
   request: Request,
@@ -320,6 +333,7 @@ export async function runScheduledJobs(
   await pruneExpiredMessages(env.DB, env.MESSAGES_RETENTION_DAYS);
   await pruneDeliveryFailures(env.DB).catch(() => { console.warn('[retention] delivery_failures cleanup unavailable; apply migrations'); });
   await pruneSignatureBuckets(env.DB).catch(() => { console.warn('[retention] signature buckets cleanup unavailable; apply migrations'); });
+  await refreshCloudConnectIfDue(env).catch(() => { console.error('[cron] cloud connect refresh failed'); });
   const igAccounts = await listIgAccounts(env.DB, { activeOnly: true });
 
   for (const account of igAccounts) {
@@ -371,6 +385,7 @@ export async function runScheduledJobs(
   }
 }
 
+export { app };
 export default {
   fetch: app.fetch,
   scheduled,
