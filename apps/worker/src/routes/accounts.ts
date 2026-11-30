@@ -19,6 +19,7 @@ import { checkAccountConnection, loadConnectionReport, saveConnectionReport, typ
 import { loadTokenDebug } from '../lib/token-debug.js';
 import { checkAppWebhook, fixAppWebhook } from '../lib/app-webhook.js';
 import { recordDeliveryFailure } from '../lib/delivery-failures.js';
+import { normalizeAccessToken, normalizeIgUserId, igUserIdProblem, tokenValidationMessage, translateValidationError, TOKEN_REQUIRED_MESSAGE, TOKEN_TOO_LONG_MESSAGE, META_UNREACHABLE_MESSAGE } from '../lib/account-input.js';
 
 import type { Env } from '../index.js';
 
@@ -101,16 +102,19 @@ accounts.post('/api/accounts', requireRole('owner'), async (c) => {
     }>();
 
     if (body.subscribeWebhooks !== undefined && typeof body.subscribeWebhooks !== 'boolean') return c.json({ success: false, error: 'subscribeWebhooks must be a boolean' }, 400);
-    if ((body.igUserId !== undefined && (typeof body.igUserId !== 'string' || !/^\d{1,64}$/.test(body.igUserId))) || typeof body.accessToken !== 'string' || !body.accessToken.trim() || body.accessToken.length>8192) {
-      return c.json({ success: false, error: 'A token and an optional numeric igUserId are required' }, 400);
-    }
+    body.accessToken = normalizeAccessToken(body.accessToken) as string | undefined;
+    body.igUserId = normalizeIgUserId(body.igUserId) as string | undefined;
+    if (typeof body.accessToken !== 'string' || !body.accessToken) return c.json({ success: false, error: TOKEN_REQUIRED_MESSAGE }, 400);
+    if (body.accessToken.length > 8192) return c.json({ success: false, error: TOKEN_TOO_LONG_MESSAGE }, 400);
+    const idProblem = igUserIdProblem(body.igUserId);
+    if (idProblem) return c.json({ success: false, error: idProblem }, 400);
 
     let connectionType;
     try { connectionType=resolveConnectionType(body.accessToken,body.connectionType); }
     catch (error) { return c.json({ success:false,error:(error as Error).message },400); }
     let profile;
     try { profile=await validateIgAccount(c.env,body.accessToken,body.igUserId,body.appSecret,{ connectionType }); }
-    catch (error) { return c.json({ success:false,error:error instanceof InstagramApiError ? `Instagram token validation failed (code ${error.code ?? error.status}). ${connectionType==='facebook_login' ? 'Check the Unified login (Facebook Login) permissions and the Instagram business asset.' : 'Check Instagram Login permissions.'}` : error instanceof InstagramTransportError ? 'Could not reach Instagram; account was not saved.' : (error as Error).message },error instanceof InstagramTransportError?502:400); }
+    catch (error) { return c.json({ success:false,error:error instanceof InstagramApiError ? tokenValidationMessage(error.code, error.status, connectionType) : error instanceof InstagramTransportError ? META_UNREACHABLE_MESSAGE : translateValidationError((error as Error).message) },error instanceof InstagramTransportError?502:400); }
     const igUserId=profile.user_id;
     // Seed the env-based default first so a newly added account can never
     // become the default by being the first ig_accounts row.
@@ -118,7 +122,7 @@ accounts.post('/api/accounts', requireRole('owner'), async (c) => {
 
     const existing = await getIgAccountByIgUserId(c.env.DB, igUserId);
     if (existing) {
-      return c.json({ success: false, error: 'an account with this igUserId already exists' }, 409);
+      return c.json({ success: false, error: 'この Instagram アカウントは既に登録されています（an account with this igUserId already exists）。一覧のトークン更新から差し替えてください。' }, 409);
     }
 
     const account = await createIgAccount(c.env.DB, {
@@ -167,12 +171,14 @@ accounts.patch('/api/accounts/:id', requireRole('owner'), async (c) => {
     let verified: Awaited<ReturnType<typeof validateIgAccount>> | undefined;
     if (body.connectionType !== undefined && body.accessToken === undefined) return c.json({ success:false,error:'connectionType can only change together with a new accessToken' },400);
     if (body.accessToken !== undefined) {
-      if (typeof body.accessToken !== 'string' || !body.accessToken.trim() || body.accessToken.length>8192) return c.json({ success:false,error:'accessToken must not be empty' },400);
+      body.accessToken = normalizeAccessToken(body.accessToken) as string;
+      if (typeof body.accessToken !== 'string' || !body.accessToken) return c.json({ success:false,error:TOKEN_REQUIRED_MESSAGE },400);
+      if (body.accessToken.length > 8192) return c.json({ success:false,error:TOKEN_TOO_LONG_MESSAGE },400);
       // Explicit choice, then the new token's prefix, then the account's current type.
       try { connectionType = body.connectionType !== undefined ? resolveConnectionType(body.accessToken,body.connectionType) : detectTokenConnectionType(body.accessToken) ?? accountConnectionType(existing); }
       catch (error) { return c.json({ success:false,error:(error as Error).message },400); }
       try { verified=await validateIgAccount(c.env,body.accessToken,existing.ig_user_id,body.appSecret ?? await readAppSecret(existing, c.env),{ connectionType }); verifiedUsername=verified.username; }
-      catch (error) { return c.json({ success:false,error:error instanceof InstagramApiError ? `Instagram token validation failed (code ${error.code ?? error.status}). Existing credentials were preserved.` : error instanceof InstagramTransportError ? 'Could not reach Instagram; existing credentials were preserved.' : (error as Error).message },error instanceof InstagramTransportError?502:400); }
+      catch (error) { return c.json({ success:false,error:error instanceof InstagramApiError ? tokenValidationMessage(error.code, error.status, connectionType, true) : error instanceof InstagramTransportError ? 'Instagram（Meta）に接続できませんでした。少し待ってからもう一度お試しください。既存の資格情報はそのまま保持されています。' : translateValidationError((error as Error).message, true) },error instanceof InstagramTransportError?502:400); }
     }
     const updated = await updateIgAccount(c.env.DB, id, {
       username: verifiedUsername,
