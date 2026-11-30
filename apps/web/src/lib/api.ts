@@ -1049,6 +1049,7 @@ export interface CloudConnectStatus {
   account: { id: string; igUserId: string; username: string | null; expiresAt: number | null; syncedAt: number } | null
   reason: string | null
   autoSync: boolean
+  blocked: 'appsecret_proof' | null
 }
 
 export interface CloudConnectSyncResult {
@@ -1063,9 +1064,9 @@ export const cloudConnectApi = {
     return res.data as CloudConnectStatus
   },
   /** Never throws for expected outcomes (未接続・拒否など): they come back as `result`. */
-  sync: async (): Promise<CloudConnectSyncResult> => {
+  sync: async (explicit = false): Promise<CloudConnectSyncResult> => {
     try {
-      const res = await fetchApi<ApiResponse<CloudConnectSyncResult>>('/api/cloud-connect/sync', { method: 'POST' })
+      const res = await fetchApi<ApiResponse<CloudConnectSyncResult>>('/api/cloud-connect/sync', { method: 'POST', body: JSON.stringify({ explicit }) })
       return res.data as CloudConnectSyncResult
     } catch (err) {
       return { result: 'error', message: err instanceof Error ? err.message.replace(/^API error:? ?\d*:? ?/, '') : '同期に失敗しました' }

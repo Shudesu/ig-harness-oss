@@ -139,3 +139,62 @@ it('scheduled refresh picks up a Cloud-side connection and a renewed token; no-o
   expect(await openToken(row.t, '222', KEY)).toBe('IGAA-renewed-token');
   expect(row.e).toBeGreaterThan(Date.now() / 1000 + 50 * 86400);
 } finally { f.sqlite.close(); } });
+
+it('accountId:null for a different account resolves via /me instead of the old marker id', async () => { const f = await fixture(); try {
+  mockFetch(connected(), { user_id: '222', username: 'shop' });
+  await f.req('/api/cloud-connect/sync', 'POST');
+  mockFetch(connected({ accountId: null, accessToken: 'IGAA-other' }), { user_id: '333', username: 'other' });
+  const r = await f.req('/api/cloud-connect/sync', 'POST');
+  expect(r.status).toBe(201);
+  expect(f.sqlite.prepare("SELECT COUNT(*) n FROM ig_accounts WHERE ig_user_id='333'").get()?.n).toBe(1);
+  expect((await loadMarker(f.db))?.igUserId).toBe('333');
+} finally { f.sqlite.close(); } });
+
+it('runs webhook subscription + check on first switch of an existing manual account, not on routine re-pulls', async () => { const f = await fixture(); try {
+  const calls: string[] = [];
+  const m = vi.fn(async (url: any, init?: any) => {
+    const u = String(url); calls.push(`${init?.method ?? 'GET'} ${u.split('?')[0]}`);
+    if (u.startsWith('https://cloud.example/')) return connected({ accountId: '111' })();
+    return new Response(JSON.stringify({ user_id: '111', username: 'main', data: [] }));
+  });
+  vi.stubGlobal('fetch', m);
+  await f.req('/api/cloud-connect/sync', 'POST');
+  expect(calls.some((c) => c.startsWith('POST') && c.includes('subscribed_apps'))).toBe(true);
+  calls.length = 0;
+  vi.stubGlobal('fetch', vi.fn(async (url: any, init?: any) => { calls.push(`${init?.method ?? 'GET'} ${String(url).split('?')[0]}`); return String(url).startsWith('https://cloud.example/') ? connected({ accountId: '111', accessToken: 'IGAA-new' })() : new Response(JSON.stringify({ user_id: '111', username: 'main' })); }));
+  await f.req('/api/cloud-connect/sync', 'POST');
+  expect(calls.some((c) => c.includes('subscribed_apps'))).toBe(false);
+} finally { f.sqlite.close(); } });
+
+it('manual token replacement releases Cloud management; only an explicit reconnect pulls again', async () => { const f = await fixture(); try {
+  const { accounts } = await import('../accounts.js');
+  mockFetch(connected({ accountId: null }), { user_id: '111', username: 'main' });
+  await f.req('/api/cloud-connect/sync', 'POST');
+  const app = new Hono<any>(); app.use('*', async (c, n) => { c.set('staff', { id: 'o', name: 'O', role: 'owner' }); await n(); }); app.route('/', accounts);
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ user_id: '111', username: 'main' }))));
+  const p = await app.request('https://w.example/api/accounts/a', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ accessToken: 'IGAA-manual' }) }, f.env);
+  expect(p.status).toBe(200);
+  expect((await loadMarker(f.db))?.state).toBe('released');
+  const st: any = await (await f.req('/api/cloud-connect/status')).json();
+  expect(st.data).toMatchObject({ state: 'none', autoSync: false });
+  const m = mockFetch(connected({ accountId: null }), { user_id: '111', username: 'main' });
+  expect(await refreshCloudConnectIfDue(f.env)).toBeNull();
+  expect(m).not.toHaveBeenCalled();
+  expect((await (await f.req('/api/cloud-connect/sync', 'POST')).json() as any).data.result).toBe('not_connected');
+  expect(m).not.toHaveBeenCalled();
+  const res = await (await import('../../lib/cloud-connect.js')).syncCloudConnect(f.env, { explicit: true });
+  expect(res.result).toBe('connected');
+  expect((await loadMarker(f.db))?.state).toBe('connected');
+} finally { f.sqlite.close(); } });
+
+it('is not offered when appsecret proof is required (Cloud-issued tokens cannot be proofed with the tenant secret)', async () => {
+  const f = await fixture('owner', { IG_REQUIRE_APPSECRET_PROOF: 'true' }); try {
+    const st: any = await (await f.req('/api/cloud-connect/status')).json();
+    expect(st.data).toMatchObject({ available: false, blocked: 'appsecret_proof', connectUrl: null });
+    const m = mockFetch(connected());
+    const r = await f.req('/api/cloud-connect/sync', 'POST');
+    expect(r.status).toBe(503);
+    expect(m).not.toHaveBeenCalled();
+    expect(await refreshCloudConnectIfDue(f.env)).toBeNull();
+  } finally { f.sqlite.close(); }
+});

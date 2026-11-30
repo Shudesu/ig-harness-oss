@@ -17,7 +17,8 @@ const ATTEMPT_KEY = 'cloud_connect:ig:last_attempt';
 const DAY = 86_400_000;
 
 export interface CloudMarker {
-  state: 'connected' | 'reconnect_required';
+  /** released = the owner replaced the token by hand; no automatic pull until an explicit reconnect. */
+  state: 'connected' | 'reconnect_required' | 'released';
   accountId: string;
   igUserId: string;
   username: string | null;
@@ -38,8 +39,13 @@ export type SyncResult =
   | { result: 'connected'; created: boolean; account: { id: string; igUserId: string; username: string | null; expiresAt: number | null } }
   | { result: 'not_connected' | 'unauthorized' | 'rejected' | 'error'; message: string };
 
+/** The central Cloud app issues the token; the tenant's own app secret cannot sign proofs for it. */
+export function cloudBlockedReason(env: E): 'appsecret_proof' | null {
+  return env.IG_REQUIRE_APPSECRET_PROOF === 'true' ? 'appsecret_proof' : null;
+}
+
 export function cloudConfigured(env: E): boolean {
-  return Boolean(env.CLOUD_CONNECT_URL && env.CLOUD_CONNECT_TENANT_ID && env.PROVIDER_CONNECT_SECRET && normalizeOrigin(env.CLOUD_CONNECT_URL));
+  return !cloudBlockedReason(env) && Boolean(env.CLOUD_CONNECT_URL && env.CLOUD_CONNECT_TENANT_ID && env.PROVIDER_CONNECT_SECRET && normalizeOrigin(env.CLOUD_CONNECT_URL));
 }
 
 async function getSetting(db: D1Database, key: string): Promise<string | null> {
@@ -59,7 +65,14 @@ export async function loadMarker(db: D1Database): Promise<CloudMarker | null> {
 const saveMarker = (db: D1Database, m: CloudMarker) => setSetting(db, MARKER_KEY, JSON.stringify(m));
 
 export async function isCloudManagedAccount(db: D1Database, accountId: string): Promise<boolean> {
-  return (await loadMarker(db))?.accountId === accountId;
+  const m = await loadMarker(db);
+  return m?.accountId === accountId && m.state !== 'released';
+}
+
+/** Manual token replacement hands the credential back to the owner (no automatic pull-back). */
+export async function releaseCloudManagement(db: D1Database, accountId: string): Promise<void> {
+  const m = await loadMarker(db);
+  if (m && m.accountId === accountId && m.state !== 'released') await saveMarker(db, { ...m, state: 'released', reason: 'manual_token' });
 }
 
 /** Server-to-server pull. The token is never logged. */
@@ -89,13 +102,15 @@ export async function pullCloudConnect(env: E): Promise<PullResult> {
 
 async function markReconnect(db: D1Database, reason: string): Promise<void> {
   const m = await loadMarker(db);
-  if (m) await saveMarker(db, { ...m, state: 'reconnect_required', reason });
+  if (m && m.state !== 'released') await saveMarker(db, { ...m, state: 'reconnect_required', reason });
 }
 
 /** Pull from Cloud and save through the manual-add path. Idempotent (upsert by igUserId). */
-export async function syncCloudConnect(env: E, opts: { afterCreate?: (account: IgAccount) => Promise<unknown> } = {}): Promise<SyncResult> {
+export async function syncCloudConnect(env: E, opts: { explicit?: boolean; afterConnect?: (account: IgAccount) => Promise<unknown> } = {}): Promise<SyncResult> {
   if (!cloudConfigured(env)) return { result: 'not_configured' };
   const db = env.DB;
+  // After a manual token replacement only an explicit reconnect (button / return) may pull again.
+  if ((await loadMarker(db))?.state === 'released' && !opts.explicit) return { result: 'not_connected', message: '手入力のトークンを使用中です。Cloud から接続し直すには「Instagramでログイン」を押してください。' };
   await setSetting(db, ATTEMPT_KEY, String(Date.now())).catch(() => {});
   const pulled = await pullCloudConnect(env);
   if (pulled.kind === 'error') return { result: 'error', message: pulled.message };
@@ -109,10 +124,12 @@ export async function syncCloudConnect(env: E, opts: { afterCreate?: (account: I
   }
 
   const marker = await loadMarker(db);
-  const expectedId = pulled.accountId ?? (marker?.igUserId || undefined);
-  let existing = expectedId ? await getIgAccountByIgUserId(db, expectedId) : null;
-  // Unchanged token: only refresh the stored metadata, no Graph call.
-  if (existing && marker?.accountId === existing.id) {
+  // Only the id Cloud states is trusted as identity; a previous marker never constrains a new token.
+  const expectedId = pulled.accountId ?? undefined;
+  // The stored marker is used only for the "same token as last time" shortcut.
+  const shortcutId = expectedId ?? (marker?.state === 'connected' ? marker.igUserId : undefined);
+  let existing = shortcutId ? await getIgAccountByIgUserId(db, shortcutId) : null;
+  if (existing && marker?.accountId === existing.id && marker.state !== 'released') {
     let same = false;
     try { same = (await openToken(existing.access_token, existing.ig_user_id, env.TOKEN_ENCRYPTION_KEY)) === pulled.accessToken; } catch { same = false; }
     if (same) {
@@ -135,6 +152,8 @@ export async function syncCloudConnect(env: E, opts: { afterCreate?: (account: I
 
   await ensureDefaultAccount(env, db);
   existing = await getIgAccountByIgUserId(db, profile.user_id);
+  // First time this account becomes Cloud-managed: the central app's webhook subscription is new.
+  const firstSwitch = !existing || !marker || marker.accountId !== existing.id || marker.state === 'released';
   const sealed = await sealToken(profile.access_token, profile.user_id, env.TOKEN_ENCRYPTION_KEY);
   const nowSec = Math.floor(Date.now() / 1000);
   const expSec = pulled.expiresAt ? Math.floor(pulled.expiresAt / 1000) : null;
@@ -150,7 +169,7 @@ export async function syncCloudConnect(env: E, opts: { afterCreate?: (account: I
   }
   await recordTokenValidity(db, account.id, true).catch(() => {});
   await saveMarker(db, { state: 'connected', accountId: account.id, igUserId: account.ig_user_id, username: account.username, expiresAt: pulled.expiresAt, syncedAt: Date.now() });
-  if (created && opts.afterCreate) await opts.afterCreate(account).catch(() => {});
+  if (firstSwitch && opts.afterConnect) await opts.afterConnect(account).catch(() => {});
   return { result: 'connected', created, account: { id: account.id, igUserId: account.ig_user_id, username: account.username, expiresAt: pulled.expiresAt } };
 }
 
@@ -171,10 +190,11 @@ export function cloudPullDue(marker: CloudMarker | null, now: number, lastAttemp
 export async function refreshCloudConnectIfDue(env: E): Promise<SyncResult | null> {
   if (!cloudConfigured(env)) return null;
   const marker = await loadMarker(env.DB);
+  if (marker?.state === 'released') return null;
   const last = Number(await getSetting(env.DB, ATTEMPT_KEY).catch(() => null)) || 0;
   if (!cloudPullDue(marker, Date.now(), last)) return null;
   const { runConnectionCheck } = await import('../routes/accounts.js');
-  return syncCloudConnect(env, { afterCreate: (a) => runConnectionCheck(env, a, true) });
+  return syncCloudConnect(env, { afterConnect: (a) => runConnectionCheck(env, a, true) });
 }
 
 export interface CloudStatus {
@@ -185,6 +205,8 @@ export interface CloudStatus {
   reason: string | null;
   /** The admin UI should call sync once on load. */
   autoSync: boolean;
+  /** Set when Cloud login cannot be offered on this tenant (manual entry only). */
+  blocked: 'appsecret_proof' | null;
 }
 
 /** Return URL must be an allowed admin origin (or this worker's); anything else falls back to a configured one. */
@@ -202,18 +224,19 @@ export function resolveReturnUrl(env: E, requested: string | undefined | null): 
 }
 
 export async function cloudStatus(env: E, requestedReturn?: string | null): Promise<CloudStatus> {
-  if (!cloudConfigured(env)) return { available: false, state: 'none', connectUrl: null, account: null, reason: null, autoSync: false };
+  const blocked = cloudBlockedReason(env);
+  if (!cloudConfigured(env)) return { available: false, state: 'none', connectUrl: null, account: null, reason: null, autoSync: false, blocked };
   const marker = await loadMarker(env.DB);
   const ret = resolveReturnUrl(env, requestedReturn);
   let base = env.IG_OAUTH_START_URL;
   if (!base || !normalizeOrigin(base)) base = `${stripTrailingSlash(env.CLOUD_CONNECT_URL!)}/api/my/connect/ig/go?tenant=${encodeURIComponent(env.CLOUD_CONNECT_TENANT_ID!)}`;
   const connectUrl = ret ? `${base}${base.includes('?') ? '&' : '?'}return=${encodeURIComponent(ret)}` : null;
   const last = Number(await getSetting(env.DB, ATTEMPT_KEY).catch(() => null)) || 0;
-  const state = !marker ? 'none' : marker.state;
+  const state = !marker || marker.state === 'released' ? 'none' : marker.state;
   return {
-    available: true, state, connectUrl, reason: marker?.reason ?? null,
-    account: marker ? { id: marker.accountId, igUserId: marker.igUserId, username: marker.username, expiresAt: marker.expiresAt, syncedAt: marker.syncedAt } : null,
+    available: true, blocked: null, state, connectUrl, reason: marker?.reason ?? null,
+    account: marker && marker.state !== 'released' ? { id: marker.accountId, igUserId: marker.igUserId, username: marker.username, expiresAt: marker.expiresAt, syncedAt: marker.syncedAt } : null,
     // Opening the admin page with Cloud configured but nothing connected (or renewal due) pulls once.
-    autoSync: !marker || (marker.state === 'connected' && cloudPullDue(marker, Date.now(), last)) || (marker.state === 'reconnect_required' && Date.now() - last >= 60_000),
+    autoSync: marker?.state === 'released' ? false : !marker || (marker.state === 'connected' && cloudPullDue(marker, Date.now(), last)) || (marker.state === 'reconnect_required' && Date.now() - last >= 60_000),
   };
 }

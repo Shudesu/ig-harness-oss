@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { requireRole } from '../middleware/role-guard.js';
-import { cloudStatus, syncCloudConnect } from '../lib/cloud-connect.js';
+import { cloudBlockedReason, cloudStatus, syncCloudConnect } from '../lib/cloud-connect.js';
 import { runConnectionCheck } from './accounts.js';
 import type { Env } from '../index.js';
 
@@ -15,7 +15,10 @@ cloudConnect.get('/api/cloud-connect/status', requireRole('owner', 'admin'), asy
 // POST /api/cloud-connect/sync - pull from Cloud and save via the account-add path.
 cloudConnect.post('/api/cloud-connect/sync', requireRole('owner'), async (c) => {
   try {
-    const r = await syncCloudConnect(c.env, { afterCreate: (a) => runConnectionCheck(c.env, a, true) });
+    if (cloudBlockedReason(c.env)) return c.json({ success: false, error: 'この環境は App Secret Proof が必須設定のため、Cloud ログイン接続は使えません。トークンの手入力をご利用ください。', data: { result: 'not_configured' } }, 503);
+    let explicit = false;
+    try { explicit = (await c.req.json<{ explicit?: unknown }>()).explicit === true; } catch { /* no body */ }
+    const r = await syncCloudConnect(c.env, { explicit, afterConnect: (a) => runConnectionCheck(c.env, a, true) });
     if (r.result === 'not_configured') return c.json({ success: false, error: 'Cloud ログイン接続はこの環境ではまだ使えません（再デプロイ後に使えます）。トークンの手入力をご利用ください。', data: { result: r.result } }, 503);
     if (r.result === 'connected') return c.json({ success: true, data: r }, r.created ? 201 : 200);
     // not_connected is a normal state, not a server failure.

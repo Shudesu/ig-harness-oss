@@ -40,7 +40,7 @@ export default function CloudLoginCard({ isOwner, onChanged }: { isOwner: boolea
         // Returned as "connected", or opened with Cloud configured but nothing saved yet: pull once.
         if (owner && (returned === 'connected' || st.autoSync) && !(returned && returned !== 'connected')) {
           setBusy(true)
-          const r = await cloudConnectApi.sync()
+          const r = await cloudConnectApi.sync(returned === 'connected')
           if (r.result === 'connected') {
             setMessage({ kind: 'ok', text: 'Instagram に接続しました。' })
             await onChanged()
@@ -55,6 +55,9 @@ export default function CloudLoginCard({ isOwner, onChanged }: { isOwner: boolea
     })()
   }, [isOwner, onChanged])
 
+  if (status && !status.available && status.blocked === 'appsecret_proof') {
+    return <p className="mb-3 text-[11px] text-kumo-subtle">この環境は App Secret Proof 必須設定のため、「Instagramでログイン」は使えません。下のフォームからトークンを入力してください。</p>
+  }
   if (!status?.available) {
     return message ? <div className="mb-3 bg-red-50 border border-red-200 rounded-lg px-3 py-2 text-xs text-red-700">{message.text}</div> : null
   }
