@@ -9,6 +9,7 @@ import { scheduledWork } from './lib/scheduled-work.js';
 import { encryptLegacyAccountTokens } from './lib/token-crypto.js';
 import { armScheduler } from './lib/scheduler-client.js';
 export { TenantScheduler } from './tenant-scheduler.js';
+import { buildOpenApi, docsHtml } from './openapi.js';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { escapeHtml } from './lib/security.js';
@@ -278,6 +279,10 @@ app.get('/terms-of-service', (c) => {
 </body></html>`);
 });
 
+// Public route index (allowlisted in auth/rate-limit). Registered before the 404 fallback so they no longer 404.
+app.get('/openapi.json', (c) => c.json(buildOpenApi(app.routes)));
+app.get('/docs', (c) => c.html(docsHtml()));
+
 // 404 fallback — API paths return JSON 404, everything else serves from static assets (admin)
 export async function handleNotFound(
   request: Request,
@@ -380,6 +385,7 @@ export async function runScheduledJobs(
   }
 }
 
+export { app };
 export default {
   fetch: app.fetch,
   scheduled,

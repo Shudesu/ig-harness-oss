@@ -81,12 +81,4 @@ export class FriendsResource {
     )
     return res.data
   }
-
-  async setRichMenu(friendId: string, richMenuId: string): Promise<void> {
-    await this.http.post(`/api/friends/${friendId}/rich-menu`, { richMenuId })
-  }
-
-  async removeRichMenu(friendId: string): Promise<void> {
-    await this.http.delete(`/api/friends/${friendId}/rich-menu`)
-  }
 }
