@@ -1,3 +1,10 @@
+## Unreleased — 送信停止スイッチ: 受信は続け、再開時に溜め送りしない（T-798）
+
+- 管理画面「配信ガードレール」の停止スイッチ（`outbound_paused`、全経路）の挙動を修正。**停止中も Webhook キューを処理して受信（DM・コメント・メンション）を記録**し、自動送信（キャンペーン・コメントルール・シナリオ・一斉送信・フォローアップ）だけを止める。
+- 従来は停止中キューを処理せず pending のまま溜め、解除した瞬間にまとめて返信が飛ぶ問題があった。いまは停止中に受信した分は処理済みになり、**再開しても送られない**。停止中の DM は返信待ちのコメントジョブも起こさない。
+- `CONNECT:` の連携は停止中でも連携自体（`external_user_id`）は記録し、完了通知 DM だけ送らない（遅れて送ることもしない）。
+- DB migration なし。
+
 ## Unreleased — Cloud ログイン接続（T-727）
 
 - **「Instagramでログイン」（Cloud 経由 OAuth）**: 設定画面にボタンを追加。Instagram で「許可」するだけで接続され、Cloud が取得・長期化・更新したトークンをテナントが pull（`GET {CLOUD_CONNECT_URL}/api/tenant/connect/ig`）して、手入力と同じ検証・暗号化・upsert 経路で保存する。`GET /api/cloud-connect/status` / `POST /api/cloud-connect/sync`（owner）。トークンは応答・ログに出さない。

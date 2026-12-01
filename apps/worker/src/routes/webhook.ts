@@ -175,8 +175,10 @@ webhook.post('/webhook', async (c) => {
 });
 
 export async function processQueuedWebhooks(db: D1Database, client: InstagramClient, account: IgAccount, workerUrl?: string, env?: CredentialEnv): Promise<void> {
-  // Operator stop switch: leave events pending, they resume after unpausing.
-  if (await isOutboundPaused(db)) return;
+  // Operator stop switch: keep receiving. Events are still drained while paused
+  // so inbound DMs/comments are recorded, but every handler skips its automated
+  // sends. Once drained they are completed, so unpausing never replays the
+  // backlog as a burst of replies.
   await drainWebhookEvents(db, account.id, async (event) => {
     const value = JSON.parse(event.payload);
     const ref = toIgAccountRef(account, env);
@@ -277,12 +279,11 @@ export async function handleMessagingEvent(
     if (event.message || event.postback) await logMessage(db,{ followerId:follower.id,direction:'in',messageType:'text',triggerSource:null,body:JSON.stringify({ text:event.message?.text ?? event.postback?.title ?? '[attachment]', channel:observeOnly?'standby':'messaging' }) });
     return;
   }
-  if (accountId) await resumeCommentJobs(db,follower.id,accountId);
-
-  // Operator stop switch (U22): inbound bookkeeping above still runs, but no
-  // automated send below happens while paused. Queue processors also skip
-  // their drains, so pending deliveries resume after unpausing.
+  // Operator stop switch: inbound bookkeeping above still runs, but no
+  // automated send below happens while paused. A DM received while paused must
+  // not wake up reply-waiting jobs either, or they would all fire on resume.
   const paused = await isOutboundPaused(db);
+  if (accountId && !paused) await resumeCommentJobs(db,follower.id,accountId);
 
   const inboundId = event.message?.mid ?? event.postback?.mid;
   if (inboundId) {
@@ -383,11 +384,6 @@ export async function handleMessagingEvent(
         .run();
     }
 
-    // Operator stop switch (U22): inbound bookkeeping above still runs, but no
-    // automated send below happens while paused. Queue processors also skip
-    // their drains, so pending deliveries resume after unpausing.
-    if (paused) return;
-
     // Check LINE Harness UUID linkage token
     if (incomingText.startsWith('CONNECT:')) {
       const token = incomingText.slice(8).trim();
@@ -407,21 +403,29 @@ export async function handleMessagingEvent(
             .bind(uid, follower.id)
             .run();
 
-          if (!paused) await igClient.sendText(senderId, '✅ LINE連携が完了しました！LINEとInstagramのアカウントが紐づけられました。');
-
-          await db
-            .prepare(
-              `INSERT INTO messages_log (follower_id, direction, message_type, body, trigger_source)
-               VALUES (?, 'out', 'text', ?, 'manual')`,
-            )
-            .bind(follower.id, JSON.stringify({ text: 'LINE連携完了通知' }))
-            .run();
+          // CONNECT: is an account-linking handshake, not marketing automation:
+          // the link itself is always recorded (data only, nothing is sent), but
+          // the confirmation DM is an outbound send and is dropped while paused —
+          // never queued, so it cannot be delivered late after unpausing.
+          if (!paused) {
+            await igClient.sendText(senderId, '✅ LINE連携が完了しました！LINEとInstagramのアカウントが紐づけられました。');
+            await db
+              .prepare(
+                `INSERT INTO messages_log (follower_id, direction, message_type, body, trigger_source)
+                 VALUES (?, 'out', 'text', ?, 'manual')`,
+              )
+              .bind(follower.id, JSON.stringify({ text: 'LINE連携完了通知' }))
+              .run();
+          }
         }
       } else {
         if (!paused) await igClient.sendText(senderId, '❌ 無効な連携コードです。LINEから再度リンクを取得してください。');
       }
       return; // Don't process further
     }
+
+    // Operator stop switch (U22): everything below is an automated send.
+    if (paused) return;
 
     if (accountId && await resumeCommentGate(db,igClient,{id:follower.id,igsid:senderId},accountId,igAccount)) return;
 
@@ -477,7 +481,7 @@ export async function handleMessagingEvent(
 
   if (event.message && !event.message.text && !event.message.quick_reply && !event.message.reply_to?.story) {
     await logMessage(db, { followerId: follower.id, direction: 'in', messageType: 'text', body: JSON.stringify({ text: '[attachment]' }), triggerSource: null });
-    if (accountId && await resumeCommentGate(db, igClient, { id: follower.id, igsid: senderId }, accountId, igAccount)) return;
+    if (!paused && accountId && await resumeCommentGate(db, igClient, { id: follower.id, igsid: senderId }, accountId, igAccount)) return;
   }
 
   if (event.message?.attachments?.some((attachment) => attachment.type === 'story_mention')) {

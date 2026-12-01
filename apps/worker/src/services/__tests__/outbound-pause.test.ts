@@ -76,22 +76,49 @@ describe('outbound stop switch (U22) — batch processors', () => {
         vi.useRealTimers();
     });
 
-    it('holds webhook drains while paused and resumes them after unpausing', async () => {
+    it('keeps receiving while paused and never replays received events as sends after unpausing', async () => {
         const { sqlite, db } = await testDatabase();
         databases.push(sqlite);
         sqlite.exec(`INSERT INTO ig_accounts(id,ig_user_id,access_token,is_default,created_at,updated_at) VALUES('a','111','test',1,'2026-01-01','2026-01-01');
-        INSERT INTO followers(id,igsid,account_id,last_inbound_at) VALUES(1,'u1','a','2020-01-01')`);
+        INSERT INTO followers(id,igsid,account_id,last_inbound_at) VALUES(1,'u1','a','2020-01-01');
+        INSERT INTO scenarios(id,name,trigger_type,trigger_keyword,is_active,account_id) VALUES(1,'KW','dm_keyword','hello',1,'a');
+        INSERT INTO scenario_steps(scenario_id,step_order,delay_minutes,message_type,body) VALUES(1,1,0,'text','{"text":"auto"}')`);
         const { queueWebhookEvents } = await import('../webhook-queue.js');
-        await queueWebhookEvents(db, 'a', [{ kind: 'messaging', value: { sender: { id: 'u1' }, message: { mid: 'mid-1', text: 'hello' } } }]);
+        await queueWebhookEvents(db, 'a', [{ kind: 'messaging', value: { sender: { id: 'u1' }, timestamp: Date.now(), message: { mid: 'mid-1', text: 'hello' } } }]);
         const client = { sendText: vi.fn(async () => ({ message_id: 'm' })), getUserProfile: vi.fn(async () => ({ username: 'u1' })) };
         await setOutboundPaused(db, true);
         const { processQueuedWebhooks } = await import('../../routes/webhook.js');
         const account = sqlite.prepare("SELECT * FROM ig_accounts WHERE id='a'").get();
         await processQueuedWebhooks(db, client as any, account as any);
-        expect(sqlite.prepare('SELECT status FROM webhook_events').get()).toMatchObject({ status: 'pending' });
+        // received and recorded while paused, but nothing sent and no scenario started
+        expect(sqlite.prepare('SELECT status FROM webhook_events').get()).toMatchObject({ status: 'completed' });
+        expect(sqlite.prepare("SELECT COUNT(*) n FROM messages_log WHERE direction='in'").get()).toMatchObject({ n: 1 });
+        expect(sqlite.prepare('SELECT COUNT(*) n FROM follower_scenarios').get()).toMatchObject({ n: 0 });
+        expect(client.sendText).not.toHaveBeenCalled();
 
         await setOutboundPaused(db, false);
         await processQueuedWebhooks(db, client as any, account as any);
-        expect(sqlite.prepare('SELECT status FROM webhook_events').get()).toMatchObject({ status: 'completed' });
+        expect(client.sendText).not.toHaveBeenCalled();
+        expect(sqlite.prepare('SELECT COUNT(*) n FROM follower_scenarios').get()).toMatchObject({ n: 0 });
+    });
+
+    it('records a CONNECT: link while paused but drops the confirmation DM for good', async () => {
+        const { sqlite, db } = await testDatabase();
+        databases.push(sqlite);
+        sqlite.exec(`INSERT INTO ig_accounts(id,ig_user_id,access_token,is_default,created_at,updated_at) VALUES('a','111','test',1,'2026-01-01','2026-01-01');
+        INSERT INTO followers(id,igsid,account_id,last_inbound_at) VALUES(1,'u1','a','2020-01-01')`);
+        sqlite.prepare("INSERT INTO tracked_links(name,ref_code,destination_url) VALUES('l','tok','https://x.example/?uid=line-1')").run();
+        const { queueWebhookEvents } = await import('../webhook-queue.js');
+        await queueWebhookEvents(db, 'a', [{ kind: 'messaging', value: { sender: { id: 'u1' }, timestamp: Date.now(), message: { mid: 'mid-c', text: 'CONNECT:tok' } } }]);
+        const client = { sendText: vi.fn(async () => ({ message_id: 'm' })), getUserProfile: vi.fn(async () => ({ username: 'u1' })) };
+        await setOutboundPaused(db, true);
+        const { processQueuedWebhooks } = await import('../../routes/webhook.js');
+        const account = sqlite.prepare("SELECT * FROM ig_accounts WHERE id='a'").get();
+        await processQueuedWebhooks(db, client as any, account as any);
+        expect(sqlite.prepare('SELECT external_user_id FROM followers').get()).toMatchObject({ external_user_id: 'line-1' });
+        expect(client.sendText).not.toHaveBeenCalled();
+        await setOutboundPaused(db, false);
+        await processQueuedWebhooks(db, client as any, account as any);
+        expect(client.sendText).not.toHaveBeenCalled();
     });
 });
