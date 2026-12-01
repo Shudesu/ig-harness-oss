@@ -1,3 +1,9 @@
+## Unreleased — Cloud から API キーなしで管理画面へ（T-806）
+
+- **`GET /admin/sso?token=…`**: The Harness Cloud が発行する1回限り・120秒の署名トークン（X / Threads / LINE Harness と同じ契約）を検証し、API キーログインと同じ HttpOnly セッション + CSRF Cookie を発行して管理画面へ 302 する。API キーも長命の資格情報も HTML・URL・ブラウザストレージに出さない（セッションは API キーのハッシュに束縛され、キーを回すと失効）。`destination=connect` は `/settings` へ（許可リスト以外の遷移先は無視）。失敗はすべて同じ 403 ページ。HEAD ではトークンを消費しない。
+- 再利用防止の台帳 `admin_sso_jti`（migration 0028, additive）。新しい secret `ADMIN_SSO_SECRET`（32文字以上。未設定なら常に拒否＝従来どおり API キーログインのみ）。
+- ログイン処理のセッション発行を `issueAdminSession` に共通化（挙動は変更なし）。
+
 ## Unreleased — Cloud ログイン接続（T-727）
 
 - **「Instagramでログイン」（Cloud 経由 OAuth）**: 設定画面にボタンを追加。Instagram で「許可」するだけで接続され、Cloud が取得・長期化・更新したトークンをテナントが pull（`GET {CLOUD_CONNECT_URL}/api/tenant/connect/ig`）して、手入力と同じ検証・暗号化・upsert 経路で保存する。`GET /api/cloud-connect/status` / `POST /api/cloud-connect/sync`（owner）。トークンは応答・ログに出さない。

@@ -3,6 +3,7 @@ import { InstagramApiError } from '@ig-harness/ig-sdk';
 import { deliveryStatus } from './routes/delivery-status.js';
 import { resolveCorsOrigin, warnMissingAdminOrigin } from './middleware/admin-auth-config.js';
 import { adminAuth } from './routes/admin-auth.js';
+import { adminSso } from './routes/admin-sso.js';
 import { publicPageHeaders } from './lib/html.js';
 import { beginActivity, endActivity } from './lib/activity.js';
 import { scheduledWork } from './lib/scheduled-work.js';
@@ -77,6 +78,8 @@ export type Env = {
     IG_USER_ID: string;
     IG_VERIFY_TOKEN: string;
     API_KEY: string;
+    /** Shared secret (>= 32 chars) for Cloud admin SSO tokens. Unset = /admin/sso always denies. */
+    ADMIN_SSO_SECRET?: string;
     WORKER_URL: string;
     IG_USERNAME?: string;
     CONTACT_EMAIL?: string;
@@ -152,6 +155,7 @@ app.use('/api/*', async (c, next) => {
 
 // Mount route groups
 app.route('/', adminAuth);
+app.route('/', adminSso);
 app.route('/', webhook);
 app.route('/', dataDeletion);
 app.route('/', friends);

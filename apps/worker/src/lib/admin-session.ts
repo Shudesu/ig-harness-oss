@@ -57,3 +57,24 @@ export async function verifySessionCsrf(c: Context<Env>, session: AdminSession):
 export function randomToken(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, '0')).join('');
 }
+
+/**
+ * Creates an admin session for an already-authenticated principal and appends the
+ * session + CSRF cookies to the response. `credential` is the secret the session is
+ * bound to (the API key); only its hash is stored, and rotating it ends the session.
+ * Shared by API-key login and the Cloud admin SSO receiver.
+ */
+export async function issueAdminSession(c: Context<Env>, staff: Principal, credential: string): Promise<{ csrfToken: string }> {
+  const id = randomToken(), csrfToken = randomToken(), now = Date.now();
+  const previous = readCookie(c, ADMIN_SESSION_COOKIE);
+  await c.env.DB.batch([
+    c.env.DB.prepare('DELETE FROM admin_sessions WHERE id_hash=?').bind(await sha256(previous)),
+    c.env.DB.prepare('DELETE FROM admin_sessions WHERE id_hash IN (SELECT id_hash FROM admin_sessions WHERE expires_at<=? LIMIT 100)').bind(now),
+    c.env.DB.prepare('INSERT INTO admin_sessions(id_hash,staff_id,credential_hash,csrf_hash,created_at,expires_at) VALUES(?,?,?,?,?,?)')
+      .bind(await sha256(id), staff.id, await sha256(credential), await sha256(csrfToken), now, now + SESSION_MAX_AGE * 1000),
+    c.env.DB.prepare('DELETE FROM admin_sessions WHERE staff_id=? AND id_hash IN (SELECT id_hash FROM admin_sessions WHERE staff_id=? AND id_hash!=? ORDER BY created_at DESC, id_hash LIMIT -1 OFFSET 19)').bind(staff.id, staff.id, await sha256(id)),
+  ]);
+  c.header('Set-Cookie', cookie(c, ADMIN_SESSION_COOKIE, id, SESSION_MAX_AGE, true), { append: true });
+  c.header('Set-Cookie', cookie(c, CSRF_COOKIE, csrfToken, SESSION_MAX_AGE, false), { append: true });
+  return { csrfToken };
+}
