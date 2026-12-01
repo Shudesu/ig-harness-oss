@@ -72,6 +72,21 @@ test('does not trust a completion ledger when the real schema has drifted', asyn
   db.close();
 });
 
+for (const [sql, missing] of [
+  ['ALTER TABLE line_harness_connections RENAME TO old_line_harness_connections', 'line_harness_connections.id'],
+  ['ALTER TABLE comment_rules RENAME COLUMN account_id TO old_account_id', 'comment_rules.account_id'],
+]) {
+  test(`rejects a completed migration ledger when ${missing} is missing`, async (t) => {
+    const db = new DatabaseSync(':memory:');
+    t.after(() => db.close());
+    await applyMigrations(adapter(db));
+    db.exec(sql);
+
+    await assert.rejects(applyMigrations(adapter(db)), {
+      message: `Schema verification failed: ${missing} missing`,
+    });
+  });
+}
 test('adopts legacy repeat-delivery history without recreating the removed unique index', async () => {
   const db = new DatabaseSync(':memory:');
   await assert.rejects(applyMigrations(adapter(db, sql => sql.includes('CREATE TABLE broadcast_runs'))), /0018/);
