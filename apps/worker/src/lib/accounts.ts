@@ -179,7 +179,7 @@ export async function getAccountClient(
   env: AccountEnv,
   db: D1Database,
   account: IgAccount,
-  options: { forHealthProbe?: boolean; skipTokenRefresh?: boolean } = {},
+  options: { forHealthProbe?: boolean; skipTokenRefresh?: boolean; timeoutMs?: number; maxReadRetries?: number } = {},
 ): Promise<InstagramClient> {
   await assertGraphAvailable(db,account.id);
   if (!options.forHealthProbe) {
@@ -204,7 +204,7 @@ export async function getAccountClient(
   if (env.IG_REQUIRE_APPSECRET_PROOF==='true' && !proofSecret) throw new Error('Instagram App Secret required for appsecret_proof');
   let blockedUntil=0;
   const observe=graphObserver(db,account.id);
-  const client = new InstagramClient({ accessToken:token,igUserId:account.ig_user_id,connectionType:accountConnectionType(account),pageId:account.page_id ?? null,apiVersion:env.IG_GRAPH_API_VERSION,appSecret:proofSecret,
+  const client = new InstagramClient({ accessToken:token,igUserId:account.ig_user_id,connectionType:accountConnectionType(account),pageId:account.page_id ?? null,apiVersion:env.IG_GRAPH_API_VERSION,appSecret:proofSecret,...(options.timeoutMs!==undefined?{timeoutMs:options.timeoutMs}:{}),...(options.maxReadRetries!==undefined?{maxReadRetries:options.maxReadRetries}:{}),
     transformMessage: async (recipientId, message, recipient) => {
       let igsid = recipientId;
       if (!igsid && recipient.comment_id) {

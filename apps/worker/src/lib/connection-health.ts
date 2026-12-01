@@ -238,7 +238,9 @@ export async function runConnectionHealth(
       ? 'アカウント側の購読チェックがまだありません（「接続チェック」を実行してください）'
       : connection.webhook.state === 'ok'
         ? `アカウント側の購読 OK（${connection.webhook.fields.join(', ')}）`
-        : `アカウント側の購読に不足: ${connection.webhook.missingFields.join(', ')}`,
+        : connection.webhook.state === 'unknown'
+          ? `アカウント側の購読は確認できませんでした（${connection.webhook.message ?? 'Meta の応答なし'}）`
+          : `アカウント側の購読に不足: ${connection.webhook.missingFields.join(', ')}`,
     evidence: { fields: connection?.webhook.fields ?? [], missingFields: connection?.webhook.missingFields ?? [] },
     nextAction: connection?.webhook.state === 'missing'
       ? action('approve', '購読し直す（subscribed_apps）', { tool: 'check_account_connection', args: { accountId, resubscribe: true, confirm: true } })

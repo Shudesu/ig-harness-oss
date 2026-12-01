@@ -85,7 +85,7 @@ function AccountCard({ account, health, isOwner }: { account: IgAccountSummary; 
     <section className="bg-kumo-base rounded-xl border border-kumo-line p-5">
       <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
         <div className="flex items-center gap-2">
-          <span className="text-base">{report ? stateIcon(report.ok ? 'ok' : 'missing') : '➖'}</span>
+          <span className="text-base">{report ? stateIcon(report.ok ? 'ok' : report.inconclusive ? 'unknown' : 'missing') : '➖'}</span>
           <h2 className="text-sm font-semibold text-kumo-default">{name}</h2>
           {account.isDefault && <span className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-green-100 text-green-700">デフォルト</span>}
           {!account.isActive && <span className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-kumo-tint text-kumo-subtle">停止中</span>}

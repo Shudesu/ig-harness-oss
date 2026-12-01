@@ -348,11 +348,13 @@ export interface IgAccountSummary {
   } | null
 }
 
-export type CheckState = 'ok' | 'missing' | 'error' | 'skipped'
+export type CheckState = 'ok' | 'missing' | 'error' | 'skipped' | 'unknown'
 
 export interface ConnectionReport {
   checkedAt: string
   ok: boolean
+  /** true when some check timed out / could not reach Meta (確認できず) */
+  inconclusive?: boolean
   profile: { state: CheckState; username?: string | null; message?: string | null }
   webhook: {
     state: CheckState

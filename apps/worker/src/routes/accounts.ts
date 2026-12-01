@@ -54,13 +54,17 @@ function serializeAccount(row: IgAccount) {
  * Run the webhook-subscription + permission check and persist it. Never
  * throws: a failed check must not undo an account that was saved.
  */
+/** Meta can take 22-28 s on slow accounts; the SDK default (8 s) made those show as errors. 30 s is the SDK maximum. A timeout is not retried (it would only double the wait). */
+export const CONNECTION_CHECK_TIMEOUT_MS = 30_000;
+
 export async function runConnectionCheck(env: Env['Bindings'], account: IgAccount, subscribe: boolean): Promise<ConnectionReport | null> {
   try {
-    const client = await getAccountClient(env, env.DB, account, { forHealthProbe: true, skipTokenRefresh: true });
+    const client = await getAccountClient(env, env.DB, account, { forHealthProbe: true, skipTokenRefresh: true, timeoutMs: CONNECTION_CHECK_TIMEOUT_MS, maxReadRetries: 0 });
     const report = await checkAccountConnection(client, { subscribe });
     await saveConnectionReport(env.DB, account.id, report);
     if (!report.ok) {
       const problems = [
+        report.inconclusive ? '一部は Meta の応答待ちで確認できませんでした（失敗とは限りません）' : null,
         report.profile.state !== 'ok' ? `プロフィール: ${report.profile.message ?? report.profile.state}` : null,
         report.webhook.state !== 'ok' ? `Webhook購読: ${report.webhook.message ?? report.webhook.state}` : null,
         report.permissions.messages.state !== 'ok' ? `DM権限: ${report.permissions.messages.message ?? report.permissions.messages.state}` : null,

@@ -1,13 +1,17 @@
-import { InstagramApiError, type InstagramClient } from '@ig-harness/ig-sdk';
+import { InstagramApiError, InstagramTransportError, type InstagramClient } from '@ig-harness/ig-sdk';
 import { describeFailure, failureHint } from './delivery-failures.js';
 /** Fields IG Harness relies on (same list as the create-ig-harness installer). */
 export const WEBHOOK_FIELDS = ['messages', 'messaging_postbacks', 'messaging_referral', 'comments', 'mentions'] as const;
 
-export type CheckState = 'ok' | 'missing' | 'error' | 'skipped';
+/** 'unknown' = Meta did not answer in time / could not be reached: neither OK nor a confirmed failure. */
+export type CheckState = 'ok' | 'missing' | 'error' | 'skipped' | 'unknown';
 export interface CheckResult { state: CheckState; message?: string | null }
 export interface ConnectionReport {
   checkedAt: string;
+  /** true only when every required check is 'ok' (comments may be 'skipped' when the account has no media). */
   ok: boolean;
+  /** true when at least one check could not be completed (timeout / unreachable), so `ok:false` does not mean a confirmed failure. */
+  inconclusive?: boolean;
   profile: CheckResult & { username?: string | null };
   webhook: CheckResult & { fields: string[]; missingFields: string[]; subscribedNow: boolean };
   permissions: { comments: CheckResult; messages: CheckResult };
@@ -21,6 +25,11 @@ function isPermissionError(error: unknown): boolean {
 }
 
 function failed(error: unknown): CheckResult {
+  if (error instanceof InstagramTransportError) {
+    return { state: 'unknown', message: error.timedOut
+      ? 'Meta からの応答が時間内に返りませんでした（確認できず）。Meta 側が混み合っている可能性があります。少し待ってから「再チェック」してください。'
+      : 'Meta に接続できず、確認できませんでした。少し待ってから「再チェック」してください。' };
+  }
   const detail = describeFailure(error);
   const hint = failureHint(detail.errorCode, detail.errorSubcode, detail.message);
   const code = detail.errorCode !== null ? `code ${detail.errorCode}: ` : '';
@@ -76,6 +85,8 @@ export async function checkAccountConnection(client: ConnectionClient, opts: { s
     else { await client.probeMediaComments(media[0].id); report.permissions.comments = { state: 'ok' }; }
   } catch (error) { report.permissions.comments = failed(error); }
 
+  const states = [report.profile.state, report.webhook.state, report.permissions.messages.state, report.permissions.comments.state];
+  report.inconclusive = states.includes('unknown');
   report.ok = report.profile.state === 'ok' && report.webhook.state === 'ok' && report.permissions.messages.state === 'ok' && report.permissions.comments.state !== 'missing' && report.permissions.comments.state !== 'error';
   return report;
 }
