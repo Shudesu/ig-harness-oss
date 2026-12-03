@@ -145,6 +145,23 @@ interface FormState {
 
 const DEFAULT_REPLY_PREVIEW = '@{{username}} コメントありがとう！📩 DMを送りました！'
 
+/** The DM text or image URL of a saved rule. The API does not type-check responseBody. */
+function storedDmContent(rule: CommentRule): string {
+  const body = rule.responseBody as { text?: unknown; url?: unknown }
+  const value = rule.responseType === 'image' ? body.url : body.text
+  return typeof value === 'string' ? value : ''
+}
+
+/** The worker requires a lowercase https:// prefix; also require a parseable URL with a host. */
+function isHttpsUrl(value: string): boolean {
+  if (!value.startsWith('https://')) return false
+  try {
+    return new URL(value).hostname !== ''
+  } catch {
+    return false
+  }
+}
+
 const DELIVERY_STATUS_LABELS: Record<string, string> = {
   sent: '送信済み',
   pending: '送信待ち',
@@ -323,9 +340,7 @@ export default function CommentRulesPage() {
           ? 'contains'
           : (rule.matchType as Exclude<MatchType, 'any_comment'>),
       responseType: rule.responseType,
-      responseText: rule.responseType === 'image'
-        ? (rule.responseBody as { url?: string }).url || ''
-        : (rule.responseBody as { text?: string }).text || '',
+      responseText: storedDmContent(rule),
       delaySeconds: rule.delaySeconds,
       isActive: rule.isActive,
       replyText: rule.replyText ?? '',
@@ -353,8 +368,8 @@ export default function CommentRulesPage() {
       setFormError(form.responseType === 'image' ? 'DMで送る画像URLを入力してください' : 'DM本文を入力してください')
       return
     }
-    if (form.responseType === 'image' && !form.responseText.startsWith('https://')) {
-      setFormError('画像URLは https:// で始まるものを入力してください')
+    if (form.responseType === 'image' && !isHttpsUrl(form.responseText)) {
+      setFormError('https:// で始まる正しい画像URLを入力してください')
       return
     }
     setSaving(true)
