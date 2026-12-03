@@ -121,4 +121,35 @@ describe('outbound stop switch (U22) — batch processors', () => {
         await processQueuedWebhooks(db, client as any, account as any);
         expect(client.sendText).not.toHaveBeenCalled();
     });
+
+    it('never sends for events received while paused but drained after unpausing, and records them', async () => {
+        const { sqlite, db } = await testDatabase();
+        databases.push(sqlite);
+        sqlite.exec(`INSERT INTO ig_accounts(id,ig_user_id,access_token,is_default,created_at,updated_at) VALUES('a','111','test',1,'2026-01-01','2026-01-01');
+        INSERT INTO followers(id,igsid,account_id,last_inbound_at) VALUES(1,'u1','a','2020-01-01');
+        INSERT INTO comment_rules(name,keyword,match_type,response_type,response_body,account_id) VALUES('r','guide','contains','text','{"text":"auto"}','a');
+        INSERT INTO scenarios(id,name,trigger_type,trigger_keyword,is_active,account_id) VALUES(1,'KW','dm_keyword','hello',1,'a');
+        INSERT INTO scenario_steps(scenario_id,step_order,delay_minutes,message_type,body) VALUES(1,1,0,'text','{"text":"auto"}')`);
+        const { queueWebhookEvents } = await import('../webhook-queue.js');
+        await setOutboundPaused(db, true);
+        await queueWebhookEvents(db, 'a', [
+            { kind: 'messaging', value: { sender: { id: 'u1' }, timestamp: Date.now(), message: { mid: 'mid-2', text: 'hello' } } },
+            { kind: 'messaging', value: { sender: { id: 'u1' }, timestamp: Date.now(), postback: { mid: 'mid-p', title: 'check', payload: 'x' } } },
+            { kind: 'comments', value: { id: 'c1', text: 'guide please', from: { id: 'u1', username: 'u1' }, media: { id: 'post' } } },
+        ]);
+        await setOutboundPaused(db, false);
+        const client = { sendText: vi.fn(async () => ({ message_id: 'm' })), getUserProfile: vi.fn(async () => ({ username: 'u1' })) };
+        const { processQueuedWebhooks } = await import('../../routes/webhook.js');
+        const account = sqlite.prepare("SELECT * FROM ig_accounts WHERE id='a'").get();
+        await processQueuedWebhooks(db, client as any, account as any);
+
+        expect(sqlite.prepare("SELECT COUNT(*) n FROM webhook_events WHERE status='completed'").get()).toMatchObject({ n: 3 });
+        expect(client.sendText).not.toHaveBeenCalled();
+        expect(sqlite.prepare('SELECT COUNT(*) n FROM follower_scenarios').get()).toMatchObject({ n: 0 });
+        expect(sqlite.prepare('SELECT COUNT(*) n FROM comment_rule_jobs').get()).toMatchObject({ n: 0 });
+        const bodies = sqlite.prepare("SELECT body FROM messages_log WHERE direction='in'").all().map((row: any) => row.body).join('\n');
+        expect(bodies).toContain('hello');
+        expect(bodies).toContain('[ボタン] check');
+        expect(bodies).toContain('guide please');
+    });
 });
