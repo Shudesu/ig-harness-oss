@@ -1,6 +1,6 @@
 import { sha256 } from '../lib/security.js';
 import { recordDeliveryFailure } from '../lib/delivery-failures.js';
-import { isOutboundPaused, RECEIVED_WHILE_PAUSED_KEY } from './human-touch.js';
+import { OUTBOUND_PAUSED_KEY, OUTBOUND_RESUMED_AT_KEY, RECEIVED_WHILE_PAUSED_KEY } from './human-touch.js';
 
 export type QueuedEvent = { account_id: string; event_key: string; kind: string; payload: string; subject_id: string | null };
 
@@ -17,13 +17,20 @@ export async function eventKey(kind: string, value: Record<string, any>): Promis
 
 export async function queueWebhookEvents(db: D1Database, accountId: string, events: Array<{ kind: string; value: Record<string, any> }>): Promise<void> {
   const statements: D1PreparedStatement[] = [];
-  const paused = await isOutboundPaused(db);
+  const startedAt = new Date().toISOString();
   for (const event of events) {
     const key = await eventKey(event.kind, event.value);
     if (!key) continue;
     statements.push(db.prepare(`INSERT OR IGNORE INTO webhook_events
-      (account_id, event_key, kind, payload, subject_id, status, received_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)`)
-      .bind(accountId, key, event.kind, JSON.stringify(paused ? { ...event.value, [RECEIVED_WHILE_PAUSED_KEY]: true } : event.value), event.value.sender?.id ?? event.value.from?.id ?? event.value.mentioned_user_id ?? null, new Date().toISOString()));
+      (account_id, event_key, kind, payload, subject_id, status, received_at) VALUES (?, ?, ?,
+      CASE WHEN EXISTS (SELECT 1 FROM integration_settings WHERE (key=? AND value='1') OR (key=? AND value>=?)) THEN ? ELSE ? END,
+      ?, 'pending', ?)`)
+      .bind(accountId, key, event.kind,
+        // Decided atomically with the insert: paused now, or resumed since this
+        // delivery started being queued (the resume sweep could not see it yet).
+        OUTBOUND_PAUSED_KEY, OUTBOUND_RESUMED_AT_KEY, startedAt,
+        JSON.stringify({ ...event.value, [RECEIVED_WHILE_PAUSED_KEY]: true }), JSON.stringify(event.value),
+        event.value.sender?.id ?? event.value.from?.id ?? event.value.mentioned_user_id ?? null, new Date().toISOString()));
   }
   // Keep each batch below D1's variable/query budget, even for large deliveries.
   for (let i = 0; i < statements.length; i += 25) await db.batch(statements.slice(i, i + 25));
@@ -37,11 +44,12 @@ export async function drainWebhookEvents(db: D1Database, accountId: string, hand
   const deadline = Date.now() + 15_000;
   for (const event of events.results) {
     if (Date.now() >= deadline) break;
-    const claim = await db.prepare(`UPDATE webhook_events SET status='processing', started_at=? WHERE account_id=? AND event_key=? AND status='pending' AND NOT EXISTS (SELECT 1 FROM data_deletion_locks WHERE account_id=?) RETURNING event_key`)
-      .bind(new Date().toISOString(), accountId, event.event_key, accountId).first();
+    const claim = await db.prepare(`UPDATE webhook_events SET status='processing', started_at=? WHERE account_id=? AND event_key=? AND status='pending' AND NOT EXISTS (SELECT 1 FROM data_deletion_locks WHERE account_id=?) RETURNING payload`)
+      .bind(new Date().toISOString(), accountId, event.event_key, accountId).first<{ payload: string }>();
     if (!claim) continue;
     try {
-      await handle(event);
+      // Use the claimed payload: a resume may have marked the row after the select.
+      await handle({ ...event, payload: claim.payload });
       await db.prepare("UPDATE webhook_events SET status='completed', payload=NULL, finished_at=? WHERE account_id=? AND event_key=?")
         .bind(new Date().toISOString(), accountId, event.event_key).run();
     } catch (error) {

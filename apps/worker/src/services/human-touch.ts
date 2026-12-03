@@ -39,10 +39,15 @@ export async function isOutboundPaused(db: D1Database): Promise<boolean> {
  *  so it must never trigger an automated send, even if drained after unpausing. */
 export const RECEIVED_WHILE_PAUSED_KEY = '_receivedWhilePaused';
 
+/** Last resume time, so that deliveries still being queued across a
+ *  pause/resume are held too. */
+export const OUTBOUND_RESUMED_AT_KEY = 'outbound_resumed_at';
+
 export async function setOutboundPaused(db: D1Database, paused: boolean): Promise<void> {
   // On resume, mark whatever is still queued first (including a backlog held by
   // a worker version that did not mark events at ingestion).
   if (!paused && await isOutboundPaused(db)) {
+    await setSettingValue(db, OUTBOUND_RESUMED_AT_KEY, new Date().toISOString());
     await db.prepare(`UPDATE webhook_events SET payload=json_set(payload,'$.${RECEIVED_WHILE_PAUSED_KEY}',json('true')) WHERE status='pending' AND payload IS NOT NULL`).run();
   }
   await setSettingValue(db, OUTBOUND_PAUSED_KEY, paused ? '1' : '0');

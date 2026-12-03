@@ -221,4 +221,91 @@ describe('outbound stop switch (U22) — batch processors', () => {
         await processQueuedWebhooks(db, client as any, account as any);
         expect(sqlite.prepare('SELECT external_user_id FROM followers').get()).toMatchObject({ external_user_id: 'line-new' });
     });
+
+    it('does not send when sending is resumed between the queue select and the claim', async () => {
+        const { sqlite, db } = await testDatabase();
+        databases.push(sqlite);
+        const { queueWebhookEvents, drainWebhookEvents } = await import('../webhook-queue.js');
+        await queueWebhookEvents(db, 'a', [{ kind: 'comments', value: { id: 'c1', text: 'guide' } }]);
+        await setOutboundPaused(db, true);
+        const resuming = { prepare: (sql: string) => {
+            const statement = db.prepare(sql);
+            if (!sql.startsWith("UPDATE webhook_events SET status='processing'")) return statement;
+            return { bind: (...args: unknown[]) => ({ first: async () => {
+                await setOutboundPaused(db, false);
+                return statement.bind(...args).first();
+            } }) };
+        } } as unknown as D1Database;
+        const payloads: string[] = [];
+        await drainWebhookEvents(resuming, 'a', async (event) => { payloads.push(event.payload); });
+        expect(payloads).toHaveLength(1);
+        expect(JSON.parse(payloads[0])).toMatchObject({ _receivedWhilePaused: true });
+    });
+
+    it('holds a delivery that was still being queued across a pause and resume', async () => {
+        const { sqlite, db } = await testDatabase();
+        databases.push(sqlite);
+        const { queueWebhookEvents } = await import('../webhook-queue.js');
+        const toggling = { prepare: db.prepare.bind(db), batch: async (statements: D1PreparedStatement[]) => {
+            await setOutboundPaused(db, true);
+            await setOutboundPaused(db, false);
+            return db.batch(statements);
+        } } as unknown as D1Database;
+        await queueWebhookEvents(toggling, 'a', [{ kind: 'comments', value: { id: 'c1', text: 'guide' } }]);
+        const row = sqlite.prepare('SELECT payload FROM webhook_events').get() as { payload: string };
+        expect(JSON.parse(row.payload)).toMatchObject({ _receivedWhilePaused: true });
+    });
+
+    it('does not mark events queued after sending has resumed', async () => {
+        vi.useFakeTimers();
+        const { sqlite, db } = await testDatabase();
+        databases.push(sqlite);
+        await setOutboundPaused(db, true);
+        await setOutboundPaused(db, false);
+        vi.advanceTimersByTime(1);
+        const { queueWebhookEvents } = await import('../webhook-queue.js');
+        await queueWebhookEvents(db, 'a', [{ kind: 'comments', value: { id: 'c1', text: 'guide' } }]);
+        const row = sqlite.prepare('SELECT payload FROM webhook_events').get() as { payload: string };
+        expect(JSON.parse(row.payload)).not.toHaveProperty('_receivedWhilePaused');
+        vi.useRealTimers();
+    });
+
+    it.each([
+        ['keeps a newer link when an older held CONNECT: is drained late', 60_000, 'line-new'],
+        ['applies a held CONNECT: that is still the latest message', -60_000, 'line-held'],
+    ])('%s', async (_name, lastInboundOffset, expected) => {
+        const { sqlite, db } = await testDatabase();
+        databases.push(sqlite);
+        sqlite.exec(`INSERT INTO ig_accounts(id,ig_user_id,access_token,is_default,created_at,updated_at) VALUES('a','111','test',1,'2026-01-01','2026-01-01')`);
+        const sentAt = Date.now() - 120_000;
+        sqlite.prepare("INSERT INTO followers(id,igsid,account_id,last_inbound_at,external_user_id) VALUES(1,'u1','a',?,'line-new')").run(new Date(sentAt + lastInboundOffset).toISOString());
+        sqlite.prepare("INSERT INTO tracked_links(name,ref_code,destination_url) VALUES('l','tok','https://x.example/?uid=line-held')").run();
+        await setOutboundPaused(db, true);
+        const { queueWebhookEvents } = await import('../webhook-queue.js');
+        await queueWebhookEvents(db, 'a', [{ kind: 'messaging', value: { sender: { id: 'u1' }, timestamp: sentAt, message: { mid: 'mid-h', text: 'CONNECT:tok' } } }]);
+        await setOutboundPaused(db, false);
+        const client = { sendText: vi.fn(), getUserProfile: vi.fn(async () => ({ username: 'u1' })) };
+        const { processQueuedWebhooks } = await import('../../routes/webhook.js');
+        const account = sqlite.prepare("SELECT * FROM ig_accounts WHERE id='a'").get();
+        await processQueuedWebhooks(db, client as any, account as any);
+        expect(sqlite.prepare('SELECT external_user_id FROM followers').get()).toMatchObject({ external_user_id: expected });
+        expect(client.sendText).not.toHaveBeenCalled();
+    });
+
+    it('keeps an auto-hidden comment received while paused in the conversation history', async () => {
+        const { sqlite, db } = await testDatabase();
+        databases.push(sqlite);
+        sqlite.exec(`INSERT INTO ig_accounts(id,ig_user_id,access_token,is_default,created_at,updated_at) VALUES('a','111','test',1,'2026-01-01','2026-01-01')`);
+        const { saveModerationSettings } = await import('../../lib/comment-moderation.js');
+        await saveModerationSettings(db, 'a', { enabled: true, words: ['spam'], mediaIds: null });
+        await setOutboundPaused(db, true);
+        const { queueWebhookEvents } = await import('../webhook-queue.js');
+        await queueWebhookEvents(db, 'a', [{ kind: 'comments', value: { id: 'c1', text: 'spam here', from: { id: 'u1', username: 'u1' }, media: { id: 'post' } } }]);
+        const client = { hideComment: vi.fn(async () => ({})) };
+        const { processQueuedWebhooks } = await import('../../routes/webhook.js');
+        const account = sqlite.prepare("SELECT * FROM ig_accounts WHERE id='a'").get();
+        await processQueuedWebhooks(db, client as any, account as any);
+        expect(client.hideComment).toHaveBeenCalledOnce();
+        expect(sqlite.prepare("SELECT COUNT(*) n FROM messages_log WHERE direction='in'").get()).toMatchObject({ n: 1 });
+    });
 });

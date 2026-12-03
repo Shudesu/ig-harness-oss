@@ -413,7 +413,13 @@ export async function handleMessagingEvent(
 
     // Check LINE Harness UUID linkage token
     if (incomingText.startsWith('CONNECT:')) {
-      const result = await recordConnectLink(db, incomingText, follower.id);
+      // A held message can be drained after a newer one from the same follower
+      // (concurrent drains); it must not replace a link that may be newer.
+      const superseded = receivedWhilePaused && !!await db
+        .prepare('SELECT 1 FROM followers WHERE id = ? AND julianday(last_inbound_at) > julianday(?)')
+        .bind(follower.id, new Date(event.timestamp || Date.now()).toISOString())
+        .first();
+      const result = await recordConnectLink(db, incomingText, follower.id, superseded);
       // CONNECT: is an account-linking handshake, not marketing automation:
       // the link itself is always recorded, but the confirmation DM is an
       // outbound send and is dropped while paused — never queued, so it cannot
@@ -574,7 +580,7 @@ async function handleCommentEvent(
   });
 
   // B-18: NG-word / spam auto-hide (before gates and rules).
-  if (accountId && await hideCommentIfModerated(db, igClient, accountId, value)) return;
+  const hidden = !!accountId && await hideCommentIfModerated(db, igClient, accountId, value);
 
   // Operator stop switch: skip gate triggers and comment rules while paused.
   // Inbound engagement forwarding above still runs so LINE mileage is kept.
@@ -592,6 +598,7 @@ async function handleCommentEvent(
     });
     return;
   }
+  if (hidden) return;
 
   // Engagement gate trigger — runs FIRST so a configured gate takes precedence
   // over the legacy comment-rule flow. If a gate fires, we skip the rule loop
