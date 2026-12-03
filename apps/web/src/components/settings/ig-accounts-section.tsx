@@ -5,9 +5,10 @@ import { accountsApi, type ConnectionReport, type IgAccountSummary } from '@/lib
 import CloudLoginCard from '@/components/settings/cloud-login-card'
 import ConnectionReportView from '@/components/connection-report'
 import { useAccount } from '@/contexts/account-context'
-import { accountFormProblem, cleanIgUserId, cleanToken, friendlyApiMessage } from '@/lib/account-form'
+import { accountFormProblem, cleanAppSecret, cleanIgUserId, cleanToken, cleanVerifyToken, friendlyApiMessage } from '@/lib/account-form'
 
 const ACCENT = '#E1306C'
+const APP_SECRET_LOCATION_HINT = 'Meta アプリのダッシュボード → ユースケース → Instagram の API 設定 画面上部の「Instagram app secret」（Facebook ログインの場合は アプリの設定 → ベーシック → アプリシークレット）。貼り付けた空白・改行は自動で除きます。'
 
 /** Real expiry from debug_token when available; row epoch otherwise; 0 = 無期限. */
 function formatExpiry(
@@ -98,8 +99,8 @@ export default function IgAccountsSection() {
       const created = await accountsApi.create({
         igUserId: cleanIgUserId(igUserId) || undefined,
         accessToken: cleanToken(accessToken),
-        ...(appSecret.trim() ? { appSecret: appSecret.trim() } : {}),
-        ...(verifyToken.trim() ? { verifyToken: verifyToken.trim() } : {}),
+        ...(cleanAppSecret(appSecret) ? { appSecret: cleanAppSecret(appSecret) } : {}),
+        ...(cleanVerifyToken(verifyToken) ? { verifyToken: cleanVerifyToken(verifyToken) } : {}),
         subscribeWebhooks,
       })
       setAddResult({
@@ -139,13 +140,13 @@ export default function IgAccountsSection() {
   const [notice, setNotice] = useState('')
 
   const handleCredSave = async (account: IgAccountSummary) => {
-    if (!credDraft.appSecret.trim() && !credDraft.verifyToken.trim()) return
+    if (!cleanAppSecret(credDraft.appSecret) && !cleanVerifyToken(credDraft.verifyToken)) return
     setCredSaving(true)
     setError('')
     try {
       await accountsApi.update(account.id, {
-        ...(credDraft.appSecret.trim() ? { appSecret: credDraft.appSecret.trim() } : {}),
-        ...(credDraft.verifyToken.trim() ? { verifyToken: credDraft.verifyToken.trim() } : {}),
+        ...(cleanAppSecret(credDraft.appSecret) ? { appSecret: cleanAppSecret(credDraft.appSecret) } : {}),
+        ...(cleanVerifyToken(credDraft.verifyToken) ? { verifyToken: cleanVerifyToken(credDraft.verifyToken) } : {}),
       })
       setCredEditId(null)
       setCredDraft({ appSecret: '', verifyToken: '' })
@@ -289,7 +290,7 @@ export default function IgAccountsSection() {
                             <button
                               type="button"
                               onClick={() => handleCredSave(account)}
-                              disabled={credSaving || (!credDraft.appSecret.trim() && !credDraft.verifyToken.trim())}
+                              disabled={credSaving || (!cleanAppSecret(credDraft.appSecret) && !cleanVerifyToken(credDraft.verifyToken))}
                               className="px-2 py-1 text-xs text-white rounded disabled:opacity-50"
                               style={{ backgroundColor: ACCENT }}
                             >
@@ -453,6 +454,7 @@ export default function IgAccountsSection() {
                       placeholder="Meta App の App Secret"
                       className="w-full px-3 py-2 border border-kumo-line rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#E1306C] font-mono placeholder:text-gray-300 placeholder:font-normal"
                     />
+                    <p className="mt-1 text-[11px] text-kumo-subtle">{APP_SECRET_LOCATION_HINT}</p>
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-kumo-subtle mb-1">Verify Token</label>
