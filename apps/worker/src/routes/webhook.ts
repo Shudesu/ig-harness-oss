@@ -249,6 +249,26 @@ export async function getOrRefreshFollower(db: D1Database, client: InstagramClie
   return follower;
 }
 
+/** CONNECT: handshake, data only (nothing is sent): link the follower to the
+ *  LINE uid carried by the tracked link. */
+async function recordConnectLink(db: D1Database, text: string, followerId: number | string): Promise<'linked' | 'no_uid' | 'invalid'> {
+  const token = text.slice(8).trim();
+  // Look up token in tracked_links (ref_code = token, destination contains uid)
+  const link = await db
+    .prepare("SELECT destination_url FROM tracked_links WHERE ref_code = ?")
+    .bind(token)
+    .first<{ destination_url: string }>();
+  if (!link) return 'invalid';
+  // Extract uid from destination URL
+  const uid = new URL(link.destination_url).searchParams.get('uid');
+  if (!uid) return 'no_uid';
+  await db
+    .prepare("UPDATE followers SET external_user_id = ?, updated_at = datetime('now') WHERE id = ?")
+    .bind(uid, followerId)
+    .run();
+  return 'linked';
+}
+
 export async function handleMessagingEvent(
   db: D1Database,
   igClient: InstagramClient,
@@ -279,6 +299,10 @@ export async function handleMessagingEvent(
   const eligible = await messagingEligibility(db,follower.id,accountId);
   if (observeOnly || eligible !== 'eligible') {
     if (event.message || event.postback) await logMessage(db,{ followerId:follower.id,direction:'in',messageType:'text',triggerSource:null,body:JSON.stringify({ text:event.message?.text ?? event.postback?.title ?? '[attachment]', channel:observeOnly?'standby':'messaging' }) });
+    // The queue payload is cleared after this, so an account link must not be
+    // lost just because no confirmation DM can be sent.
+    const text = event.message?.quick_reply?.payload ?? event.message?.text ?? '';
+    if (!observeOnly && text.startsWith('CONNECT:')) await recordConnectLink(db, text, follower.id);
     return;
   }
   // Operator stop switch: inbound bookkeeping above still runs, but no
@@ -388,40 +412,22 @@ export async function handleMessagingEvent(
 
     // Check LINE Harness UUID linkage token
     if (incomingText.startsWith('CONNECT:')) {
-      const token = incomingText.slice(8).trim();
-      // Look up token in tracked_links (ref_code = token, destination contains uid)
-      const link = await db
-        .prepare("SELECT destination_url FROM tracked_links WHERE ref_code = ?")
-        .bind(token)
-        .first<{ destination_url: string }>();
-
-      if (link) {
-        // Extract uid from destination URL
-        const url = new URL(link.destination_url);
-        const uid = url.searchParams.get('uid');
-        if (uid) {
-          await db
-            .prepare("UPDATE followers SET external_user_id = ?, updated_at = datetime('now') WHERE id = ?")
-            .bind(uid, follower.id)
-            .run();
-
-          // CONNECT: is an account-linking handshake, not marketing automation:
-          // the link itself is always recorded (data only, nothing is sent), but
-          // the confirmation DM is an outbound send and is dropped while paused —
-          // never queued, so it cannot be delivered late after unpausing.
-          if (!paused) {
-            await igClient.sendText(senderId, '✅ LINE連携が完了しました！LINEとInstagramのアカウントが紐づけられました。');
-            await db
-              .prepare(
-                `INSERT INTO messages_log (follower_id, direction, message_type, body, trigger_source)
-                 VALUES (?, 'out', 'text', ?, 'manual')`,
-              )
-              .bind(follower.id, JSON.stringify({ text: 'LINE連携完了通知' }))
-              .run();
-          }
-        }
-      } else {
-        if (!paused) await igClient.sendText(senderId, '❌ 無効な連携コードです。LINEから再度リンクを取得してください。');
+      const result = await recordConnectLink(db, incomingText, follower.id);
+      // CONNECT: is an account-linking handshake, not marketing automation:
+      // the link itself is always recorded, but the confirmation DM is an
+      // outbound send and is dropped while paused — never queued, so it cannot
+      // be delivered late after unpausing.
+      if (result === 'linked' && !paused) {
+        await igClient.sendText(senderId, '✅ LINE連携が完了しました！LINEとInstagramのアカウントが紐づけられました。');
+        await db
+          .prepare(
+            `INSERT INTO messages_log (follower_id, direction, message_type, body, trigger_source)
+             VALUES (?, 'out', 'text', ?, 'manual')`,
+          )
+          .bind(follower.id, JSON.stringify({ text: 'LINE連携完了通知' }))
+          .run();
+      } else if (result === 'invalid' && !paused) {
+        await igClient.sendText(senderId, '❌ 無効な連携コードです。LINEから再度リンクを取得してください。');
       }
       return; // Don't process further
     }
@@ -558,19 +564,6 @@ async function handleCommentEvent(
   const follower = (await getFriendByIgsid(db,senderId)) ?? await upsertFriend(db,{ igsid:senderId,username:value.from.username,accountId });
   if (accountId && follower.account_id !== accountId) throw new Error('Follower account mismatch');
 
-  // The queue payload is cleared once drained, so a comment that gets no reply
-  // because of the stop switch is recorded here.
-  const paused = receivedWhilePaused || await isOutboundPaused(db);
-  if (paused) {
-    await logMessage(db, {
-      followerId: follower.id,
-      direction: 'in',
-      messageType: 'text',
-      body: JSON.stringify({ text: commentText ?? '', kind: 'comment', commentId: value.id, mediaId }),
-      triggerSource: null,
-    });
-  }
-
   await forwardLinkedInstagramEngagement(db, {
     followerId: follower.id,
     eventType: 'instagram_comment_created',
@@ -584,7 +577,20 @@ async function handleCommentEvent(
 
   // Operator stop switch: skip gate triggers and comment rules while paused.
   // Inbound engagement forwarding above still runs so LINE mileage is kept.
-  if (paused) return;
+  // Read the switch here, not earlier, so a pause that started during the steps
+  // above cannot leave a reply job behind to be sent on resume.
+  if (receivedWhilePaused || await isOutboundPaused(db)) {
+    // The queue payload is cleared once drained, so a comment that gets no
+    // reply because of the stop switch is recorded here.
+    await logMessage(db, {
+      followerId: follower.id,
+      direction: 'in',
+      messageType: 'text',
+      body: JSON.stringify({ text: commentText ?? '', kind: 'comment', commentId: value.id, mediaId }),
+      triggerSource: null,
+    });
+    return;
+  }
 
   // Engagement gate trigger — runs FIRST so a configured gate takes precedence
   // over the legacy comment-rule flow. If a gate fires, we skip the rule loop

@@ -152,4 +152,40 @@ describe('outbound stop switch (U22) — batch processors', () => {
         expect(bodies).toContain('[ボタン] check');
         expect(bodies).toContain('guide please');
     });
+
+    it('does not enqueue a comment reply when the switch is turned on while the comment is being processed', async () => {
+        const { sqlite, db } = await testDatabase();
+        databases.push(sqlite);
+        sqlite.exec(`INSERT INTO ig_accounts(id,ig_user_id,access_token,is_default,created_at,updated_at) VALUES('a','111','test',1,'2026-01-01','2026-01-01');
+        INSERT INTO comment_rules(name,keyword,match_type,response_type,response_body,account_id) VALUES('r','guide','contains','text','{"text":"auto"}','a')`);
+        const { queueWebhookEvents } = await import('../webhook-queue.js');
+        await queueWebhookEvents(db, 'a', [{ kind: 'comments', value: { id: 'c1', text: 'guide', from: { id: 'u1', username: 'u1' }, media: { id: 'post' } } }]);
+        // flip the switch mid-handler: right after the follower row is looked up
+        const flipping = { ...db, prepare: (sql: string) => {
+            if (sql.includes('INSERT INTO followers')) sqlite.exec("INSERT INTO integration_settings(key,value) VALUES('outbound_paused','1')");
+            return db.prepare(sql);
+        }, batch: db.batch.bind(db) } as unknown as D1Database;
+        const { processQueuedWebhooks } = await import('../../routes/webhook.js');
+        const account = sqlite.prepare("SELECT * FROM ig_accounts WHERE id='a'").get();
+        await processQueuedWebhooks(flipping, {} as any, account as any);
+        expect(sqlite.prepare("SELECT value FROM integration_settings WHERE key='outbound_paused'").get()).toMatchObject({ value: '1' });
+        expect(sqlite.prepare('SELECT COUNT(*) n FROM comment_rule_jobs').get()).toMatchObject({ n: 0 });
+        expect(sqlite.prepare("SELECT COUNT(*) n FROM messages_log WHERE direction='in'").get()).toMatchObject({ n: 1 });
+    });
+
+    it('records a CONNECT: link even when the messaging window has already expired', async () => {
+        const { sqlite, db } = await testDatabase();
+        databases.push(sqlite);
+        sqlite.exec(`INSERT INTO ig_accounts(id,ig_user_id,access_token,is_default,created_at,updated_at) VALUES('a','111','test',1,'2026-01-01','2026-01-01');
+        INSERT INTO followers(id,igsid,account_id,last_inbound_at) VALUES(1,'u1','a','2020-01-01')`);
+        sqlite.prepare("INSERT INTO tracked_links(name,ref_code,destination_url) VALUES('l','tok','https://x.example/?uid=line-1')").run();
+        const { queueWebhookEvents } = await import('../webhook-queue.js');
+        await queueWebhookEvents(db, 'a', [{ kind: 'messaging', value: { sender: { id: 'u1' }, timestamp: Date.now() - 2 * 86_400_000, message: { mid: 'mid-old', text: 'CONNECT:tok' } } }]);
+        const client = { sendText: vi.fn(async () => ({ message_id: 'm' })), getUserProfile: vi.fn(async () => ({ username: 'u1' })) };
+        const { processQueuedWebhooks } = await import('../../routes/webhook.js');
+        const account = sqlite.prepare("SELECT * FROM ig_accounts WHERE id='a'").get();
+        await processQueuedWebhooks(db, client as any, account as any);
+        expect(sqlite.prepare('SELECT external_user_id FROM followers').get()).toMatchObject({ external_user_id: 'line-1' });
+        expect(client.sendText).not.toHaveBeenCalled();
+    });
 });
