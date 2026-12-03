@@ -256,7 +256,7 @@ export async function runConnectionHealth(
       ? '権限チェックがまだありません'
       : permStates.every((s) => s === 'ok' || s === 'skipped')
         ? 'DM・コメント権限は確認できています'
-        : `権限に問題: DM=${perms?.messages?.message ?? perms?.messages?.state ?? '-'} / コメント=${perms?.comments?.message ?? perms?.comments?.state ?? '-'}`,
+        : `${permStates.includes('unknown') && !permStates.includes('missing') && !permStates.includes('error') ? '権限を確認できませんでした' : '権限に問題'}: DM=${perms?.messages?.message ?? perms?.messages?.state ?? '-'} / コメント=${perms?.comments?.message ?? perms?.comments?.state ?? '-'}`,
     evidence: { messages: perms?.messages?.state ?? null, comments: perms?.comments?.state ?? null },
     nextAction: permStates.includes('missing')
       ? action('human_console', '該当 permission の承認状態を Meta アプリで確認する', { docs: 'Meta アプリ > App Review > Permissions and Features' })

@@ -61,8 +61,8 @@ export async function checkAccountConnection(client: ConnectionClient, opts: { s
     try {
       // subscribed_fields replaces the account's field list: keep extra
       // fields the operator subscribed manually (e.g. mentions, standby).
-      let current: string[] = [];
-      try { current = await client.getSubscribedFields(); } catch { /* fall back to the required set */ }
+      // If the current list cannot be read, do not write (it would drop them).
+      const current = await client.getSubscribedFields();
       const result = await client.subscribeApp([...new Set([...client.requiredWebhookFields(), ...current])]);
       report.webhook.subscribedNow = result?.success === true;
     } catch (error) { subscribeError = error; }
@@ -73,7 +73,9 @@ export async function checkAccountConnection(client: ConnectionClient, opts: { s
     report.webhook = { ...report.webhook, fields, missingFields: missing, state: missing.length ? 'missing' : 'ok',
       message: missing.length ? `未購読: ${missing.join(', ')}${subscribeError ? `（購読の実行に失敗: ${failed(subscribeError).message}）` : ''}` : null };
   } catch (error) {
-    const failure = failed(subscribeError ?? error);
+    // A definite answer from either call wins over a timeout.
+    const failures = (subscribeError ? [subscribeError, error] : [error]).map(failed);
+    const failure = failures.find((f) => f.state !== 'unknown') ?? failures[0];
     // Nothing was read: do not list the initial required fields as confirmed gaps.
     report.webhook = { ...report.webhook, ...failure, ...(failure.state === 'unknown' ? { missingFields: [] } : {}) };
   }

@@ -218,4 +218,21 @@ describe('connection-type aware required webhook fields', () => {
     expect(report.ok).toBe(false);
     expect(report.inconclusive).toBe(false);
   });
+
+  it('does not overwrite the subscription when the current fields cannot be read', async () => {
+    const client: any = okClient();
+    client.getSubscribedFields.mockRejectedValueOnce(new InstagramTransportError(true));
+    const report = await checkAccountConnection(client, { subscribe: true });
+    expect(client.subscribeApp).not.toHaveBeenCalled();
+    expect(report.webhook.subscribedNow).toBe(false);
+  });
+
+  it('prefers a definite webhook read error over a subscribe timeout', async () => {
+    const client: any = okClient();
+    client.subscribeApp.mockRejectedValue(new InstagramTransportError(true));
+    client.getSubscribedFields.mockResolvedValueOnce([]).mockRejectedValue(new InstagramApiError('x', 403, 200));
+    const report = await checkAccountConnection(client, { subscribe: true });
+    expect(report.webhook.state).toBe('missing');
+    expect(report.inconclusive).toBe(false);
+  });
 });
