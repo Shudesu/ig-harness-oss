@@ -97,10 +97,9 @@ it('denies when no admin origin can be resolved, and when the API key is rotated
   const refused = await none.sso(token);
   expect(refused.status).toBe(403); expect(cookiesOf(refused)).toHaveLength(0);
   expect(none.sqlite.prepare('SELECT COUNT(*) n FROM admin_sessions').get()).toMatchObject({ n: 0 });
-  expect(none.sqlite.prepare('SELECT COUNT(*) n FROM admin_sso_jti').get()).toMatchObject({ n: 0 });
-  // The token was not consumed, so it still works once the origin is configured.
+  // The token is spent anyway: fixing the configuration does not revive it.
   none.env.ADMIN_ORIGIN = 'https://tenant.example.com';
-  expect((await none.sso(token)).status).toBe(302);
+  expect((await none.sso(token)).status).toBe(403);
   const { sso, request, env } = await fixture({ ASSETS: {} });
   const cookie = cookiesOf(await sso(await signAdminSsoToken(SECRET, claims()))).map(s => s.split(';')[0]).join('; ');
   env.API_KEY = 'rotated-key';

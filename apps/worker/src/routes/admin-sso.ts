@@ -28,18 +28,20 @@ adminSso.get('/admin/sso', async (c) => {
   const token = c.req.query('token') ?? '';
   if (secret.length < ADMIN_SSO_MIN_SECRET_LENGTH || !c.env.API_KEY) return denied('sso_not_configured');
   if (!token || token.length > 4096) return denied('missing_or_oversized_token');
-  const config = resolveAdminAuthConfig(c.env, { requestOrigin: new URL(c.req.url).origin });
-  if (config.misconfigured) return denied('admin_auth_misconfigured');
-  // Bundled admin (ASSETS) is same-origin; a separately hosted admin is the configured origin.
-  // Resolved before the jti is burned: a denial must never leave a session behind.
-  const base = c.env.ASSETS ? '' : (config.allowedOrigins[0] ?? '');
-  if (!c.env.ASSETS && !base) return denied('no_admin_origin');
-
   const result = await verifyAdminSsoToken(secret, token, Math.floor(Date.now() / 1000));
   if (!result.ok) return denied(result.reason);
+  // Burn the jti before any later denial: the token travels in the URL (and so may
+  // reach request logs), so a validly signed one must not stay redeemable after use.
   try {
     await c.env.DB.prepare("INSERT INTO admin_sso_jti (jti, seen_at) VALUES (?, datetime('now'))").bind(result.payload.jti).run();
   } catch { return denied('replay_or_ledger_unavailable'); }
+
+  // Every denial below must come before the session is issued: a 403 must never leave one behind.
+  const config = resolveAdminAuthConfig(c.env, { requestOrigin: new URL(c.req.url).origin });
+  if (config.misconfigured) return denied('admin_auth_misconfigured');
+  // Bundled admin (ASSETS) is same-origin; a separately hosted admin is the configured origin.
+  const base = c.env.ASSETS ? '' : (config.allowedOrigins[0] ?? '');
+  if (!c.env.ASSETS && !base) return denied('no_admin_origin');
   c.executionCtx?.waitUntil(c.env.DB.prepare("DELETE FROM admin_sso_jti WHERE seen_at < datetime('now','-1 day')").run().then(() => undefined, () => undefined));
 
   try { await issueAdminSession(c, { id: 'env-owner', name: 'Owner', role: 'owner' }, c.env.API_KEY); }
