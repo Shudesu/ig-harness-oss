@@ -62,7 +62,11 @@ export async function checkAccountConnection(client: ConnectionClient, opts: { s
       // subscribed_fields replaces the account's field list: keep extra
       // fields the operator subscribed manually (e.g. mentions, standby).
       // If the current list cannot be read, do not write (it would drop them).
-      const current = await client.getSubscribedFields();
+      // A timeout is not retried by the client, so give this read one more try.
+      const current = await client.getSubscribedFields().catch((error: unknown) => {
+        if (error instanceof InstagramTransportError) return client.getSubscribedFields();
+        throw error;
+      });
       const result = await client.subscribeApp([...new Set([...client.requiredWebhookFields(), ...current])]);
       report.webhook.subscribedNow = result?.success === true;
     } catch (error) { subscribeError = error; }

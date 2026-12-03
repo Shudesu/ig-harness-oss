@@ -245,9 +245,12 @@ export async function runConnectionHealth(
             ? `アカウント側の購読に不足: ${connection.webhook.missingFields.join(', ')}`
             : `アカウント側の購読を読み取れませんでした（${connection.webhook.message ?? connection.webhook.state}）`,
     evidence: { fields: connection?.webhook.fields ?? [], missingFields: connection?.webhook.missingFields ?? [] },
-    nextAction: connection?.webhook.state === 'missing'
-      ? action('approve', '購読し直す（subscribed_apps）', { tool: 'check_account_connection', args: { accountId, resubscribe: true, confirm: true } })
-      : undefined,
+    nextAction: connection?.webhook.state !== 'missing'
+      ? undefined
+      : connection.webhook.missingFields.length
+        ? action('approve', '購読し直す（subscribed_apps）', { tool: 'check_account_connection', args: { accountId, resubscribe: true, confirm: true } })
+        // The read itself was refused: resubscribing cannot get past it.
+        : action('human_console', '購読を読み取る権限を Meta アプリとアクセストークンで確認してから再チェックする', { docs: 'Meta アプリ > App Review > Permissions and Features' }),
   });
   const perms = connection?.permissions;
   const permStates = [perms?.messages?.state, perms?.comments?.state];

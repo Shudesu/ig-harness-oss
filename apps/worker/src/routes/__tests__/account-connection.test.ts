@@ -221,10 +221,19 @@ describe('connection-type aware required webhook fields', () => {
 
   it('does not overwrite the subscription when the current fields cannot be read', async () => {
     const client: any = okClient();
-    client.getSubscribedFields.mockRejectedValueOnce(new InstagramTransportError(true));
+    client.getSubscribedFields.mockRejectedValue(new InstagramTransportError(true));
     const report = await checkAccountConnection(client, { subscribe: true });
     expect(client.subscribeApp).not.toHaveBeenCalled();
     expect(report.webhook.subscribedNow).toBe(false);
+  });
+
+  it('resubscribes with the recovered field list when only the first read times out', async () => {
+    const client: any = okClient();
+    client.subscribeApp.mockResolvedValue({ success: true });
+    client.getSubscribedFields.mockResolvedValue(['standby', ...WEBHOOK_FIELDS]).mockRejectedValueOnce(new InstagramTransportError(true)).mockResolvedValueOnce(['standby']);
+    const report = await checkAccountConnection(client, { subscribe: true });
+    expect(client.subscribeApp).toHaveBeenCalledWith([...WEBHOOK_FIELDS, 'standby']);
+    expect(report.webhook).toMatchObject({ state: 'ok', subscribedNow: true });
   });
 
   it('prefers a definite webhook read error over a subscribe timeout', async () => {
