@@ -249,8 +249,8 @@ export async function runConnectionHealth(
       ? undefined
       : connection.webhook.missingFields.length
         ? action('approve', '購読し直す（subscribed_apps）', { tool: 'check_account_connection', args: { accountId, resubscribe: true, confirm: true } })
-        // The read itself was refused: resubscribing cannot get past it.
-        : action('human_console', '購読を読み取る権限を Meta アプリとアクセストークンで確認してから再チェックする', { docs: 'Meta アプリ > App Review > Permissions and Features' }),
+        // No confirmed field gap: a read or the subscribe write was refused, so check permissions first.
+        : action('human_console', '購読の読み取り・書き込み権限を Meta アプリとアクセストークンで確認してから再チェックする', { docs: 'Meta アプリ > App Review > Permissions and Features' }),
   });
   const perms = connection?.permissions;
   const permStates = [perms?.messages?.state, perms?.comments?.state];
