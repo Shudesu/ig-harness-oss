@@ -8,6 +8,7 @@ account_id = "YOUR_ACCOUNT_ID"
 # [assets]
 # directory = "./public"
 # not_found_handling = "single-page-application"
+# run_worker_first = ["/admin/sso"]  # SSO links must reach the Worker, not the SPA shell
 
 [[d1_databases]]
 binding = "DB"

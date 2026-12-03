@@ -5,7 +5,8 @@ IG Harness 側の受け口（`GET /admin/sso`）はこの PR で追加。Cloud�
 ## 前提（デプロイ順）
 1. IG Harness の各テナント Worker に本 PR を配布し、migration 0028（`admin_sso_jti`）を適用。
 2. 各テナント Worker に secret `ADMIN_SSO_SECRET` を投入。値は他の Harness と同じく `deriveTenantSsoSecret(tenantId, SSO_MASTER_KEY)` の出力（Cloud の provisioner が LINE / X / Threads にしているのと同じ手順に Instagram を含める）。未投入の Worker は常に 403 になるだけで、API キーログインは従来どおり使える。
-3. 1・2 が済んだテナントだけ、下の Cloud 切替を有効にする（先に切り替えると 403 ページになる）。
+3. 管理画面を Worker に同梱（`[assets]`）して `not_found_handling = "single-page-application"` を使う配布では、`[assets]` に `run_worker_first = ["/admin/sso"]` を入れる（既に指定があれば `/admin/sso` を足す）。無いと、ブラウザで開いたときに Worker を通らず管理画面の HTML が返り、token が交換されないことがある。
+4. 1〜3 が済んだテナントだけ、下の Cloud 切替を有効にする（先に切り替えるとログインできない）。
 
 ## Cloud 側の変更
 - `console/src/pages/Overview.tsx:234-253`: product が `instagram` のときも、他の Harness と同じ `/api/my/admin-sso?tenant=<id>` へのリンク（ボタン名は「管理画面を開く」）にする。「APIキーで開く」の分岐を外す。

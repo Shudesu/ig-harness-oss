@@ -16,8 +16,6 @@ import { resolveAdminAuthConfig } from '../middleware/admin-auth-config.js';
 export const adminSso = new Hono<Env>();
 
 const DENIED = '<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8"><title>リンクが無効です</title></head><body style="font-family:sans-serif;max-width:480px;margin:80px auto;text-align:center;"><h1 style="font-size:18px;">リンクの有効期限が切れました</h1><p>お手数ですが、管理ポータル（The Harness Cloud）から「管理画面を開く」をもう一度押してください。</p></body></html>';
-// Allowlisted destination hints only — never a caller-supplied path or URL.
-const DESTINATIONS: Record<string, string> = { connect: '/settings' };
 
 adminSso.get('/admin/sso', async (c) => {
   c.header('Cache-Control', 'no-store');
@@ -32,6 +30,10 @@ adminSso.get('/admin/sso', async (c) => {
   if (!token || token.length > 4096) return denied('missing_or_oversized_token');
   const config = resolveAdminAuthConfig(c.env, { requestOrigin: new URL(c.req.url).origin });
   if (config.misconfigured) return denied('admin_auth_misconfigured');
+  // Bundled admin (ASSETS) is same-origin; a separately hosted admin is the configured origin.
+  // Resolved before the jti is burned: a denial must never leave a session behind.
+  const base = c.env.ASSETS ? '' : (config.allowedOrigins[0] ?? '');
+  if (!c.env.ASSETS && !base) return denied('no_admin_origin');
 
   const result = await verifyAdminSsoToken(secret, token, Math.floor(Date.now() / 1000));
   if (!result.ok) return denied(result.reason);
@@ -43,9 +45,7 @@ adminSso.get('/admin/sso', async (c) => {
   try { await issueAdminSession(c, { id: 'env-owner', name: 'Owner', role: 'owner' }, c.env.API_KEY); }
   catch { return denied('session_unavailable'); }
 
-  // Bundled admin (ASSETS) is same-origin; a separately hosted admin is the configured origin.
-  const path = DESTINATIONS[c.req.query('destination') ?? ''] ?? '/';
-  const base = c.env.ASSETS ? '' : (config.allowedOrigins[0] ?? '');
-  if (!c.env.ASSETS && !base) return denied('no_admin_origin');
+  // Allowlisted destination hints only — never a caller-supplied path or URL.
+  const path = c.req.query('destination') === 'connect' ? '/settings' : '/';
   return c.redirect(`${base}${path}`, 302);
 });

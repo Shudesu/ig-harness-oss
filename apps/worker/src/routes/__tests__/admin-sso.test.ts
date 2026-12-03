@@ -81,6 +81,8 @@ it('only honours allowlisted destinations and never an arbitrary redirect target
   expect((await sso(await signAdminSsoToken(SECRET, claims()), '&destination=connect')).headers.get('Location')).toBe('/settings');
   expect((await sso(await signAdminSsoToken(SECRET, claims()), '&destination=https://evil.example')).headers.get('Location')).toBe('/');
   expect((await sso(await signAdminSsoToken(SECRET, claims()), '&redirect=https://evil.example')).headers.get('Location')).toBe('/');
+  for (const inherited of ['constructor', '__proto__', 'toString'])
+    expect((await sso(await signAdminSsoToken(SECRET, claims()), `&destination=${inherited}`)).headers.get('Location')).toBe('/');
 });
 
 it('redirects to the configured admin origin when the admin is hosted separately', async () => {
@@ -91,7 +93,14 @@ it('redirects to the configured admin origin when the admin is hosted separately
 
 it('denies when no admin origin can be resolved, and when the API key is rotated the session dies', async () => {
   const none = await fixture({ ADMIN_ORIGIN: undefined });
-  expect((await none.sso(await signAdminSsoToken(SECRET, claims()))).status).toBe(403);
+  const token = await signAdminSsoToken(SECRET, claims());
+  const refused = await none.sso(token);
+  expect(refused.status).toBe(403); expect(cookiesOf(refused)).toHaveLength(0);
+  expect(none.sqlite.prepare('SELECT COUNT(*) n FROM admin_sessions').get()).toMatchObject({ n: 0 });
+  expect(none.sqlite.prepare('SELECT COUNT(*) n FROM admin_sso_jti').get()).toMatchObject({ n: 0 });
+  // The token was not consumed, so it still works once the origin is configured.
+  none.env.ADMIN_ORIGIN = 'https://tenant.example.com';
+  expect((await none.sso(token)).status).toBe(302);
   const { sso, request, env } = await fixture({ ASSETS: {} });
   const cookie = cookiesOf(await sso(await signAdminSsoToken(SECRET, claims()))).map(s => s.split(';')[0]).join('; ');
   env.API_KEY = 'rotated-key';
