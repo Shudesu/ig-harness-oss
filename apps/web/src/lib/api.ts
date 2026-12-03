@@ -353,6 +353,8 @@ export type CheckState = 'ok' | 'missing' | 'error' | 'skipped'
 export interface ConnectionReport {
   checkedAt: string
   ok: boolean
+  /** Added by POST connection-check: Meta-app-side field subscription (null = could not be read). */
+  appWebhook?: AppWebhookReport | null
   profile: { state: CheckState; username?: string | null; message?: string | null }
   webhook: {
     state: CheckState
@@ -365,6 +367,17 @@ export interface ConnectionReport {
     comments: { state: CheckState; message?: string | null }
     messages: { state: CheckState; message?: string | null }
   }
+}
+
+/** Meta-app-side webhook field subscription (GET /{app-id}/subscriptions), distinct from the account's subscribed_apps. */
+export interface AppWebhookReport {
+  checkedAt: string
+  status: 'ok' | 'fail' | 'unknown'
+  appId: string | null
+  callbackUrl: string | null
+  missingFields: string[]
+  callbackMatches: boolean | null
+  message?: string | null
 }
 
 export type IgAccountCreateResult = IgAccountSummary & { connection?: ConnectionReport | null }
@@ -417,6 +430,10 @@ export const accountsApi = {
     )
     if (!res.data) throw new Error(res.error || '接続チェックに失敗しました')
     return res.data
+  },
+  appWebhook: async (id: string): Promise<AppWebhookReport | null> => {
+    const res = await fetchApi<ApiResponse<AppWebhookReport>>(`/api/accounts/${encodeURIComponent(id)}/app-webhook`)
+    return res.data ?? null
   },
   subscribeWebhooks: async (id: string): Promise<{ connectionType: string; node: string; fields: string[] }> => {
     const res = await fetchApi<ApiResponse<{ connectionType: string; node: string; fields: string[] }>>(`/api/accounts/${id}/subscribe-webhooks`, { method: 'POST' })

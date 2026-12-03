@@ -9,6 +9,7 @@ import {
   deliveryFailuresApi,
   DELIVERY_FAILURE_SOURCE_LABELS,
   type AccountHealthApi,
+  type AppWebhookReport,
   type ConnectionReport,
   type DeliveryFailure,
   type DeliveryFailureSource,
@@ -16,6 +17,7 @@ import {
 } from '@/lib/api'
 import { formatDateTime, metaErrorHint } from '@/lib/meta-errors'
 import { useAccount } from '@/contexts/account-context'
+import { webhookWarning, WEBHOOK_FIELD_ACTION } from '@/lib/webhook-warning'
 
 const ACCENT = '#E1306C'
 
@@ -41,7 +43,7 @@ function tokenApiLine(h: AccountHealthApi | undefined) {
 
 function webhookLine(h: AccountHealthApi | undefined) {
   const at = h?.last_webhook_event_at
-  if (!at) return { icon: '⚠️', text: 'まだ受信していません', hint: 'Webhook購読と Meta アプリの Callback URL を確認し、テストでコメントしてみてください。' }
+  if (!at) return { icon: '⚠️', text: 'まだ受信していません', hint: `Webhook購読と Meta アプリの Callback URL を確認し、${WEBHOOK_FIELD_ACTION}` }
   const hours = (Date.now() - new Date(at).getTime()) / 3_600_000
   if (hours > 72) return { icon: '⚠️', text: `${formatDateTime(at)}（3日以上受信なし）`, hint: '購読が外れていないか「Webhook購読をやり直す」で確認してください。' }
   return { icon: '✅', text: formatDateTime(at), hint: null }
@@ -63,16 +65,25 @@ function AccountCard({ account, health, isOwner }: { account: IgAccountSummary; 
   const [report, setReport] = useState<ConnectionReport | null>(account.connection ?? health?.connection ?? null)
   const [busy, setBusy] = useState<'' | 'check' | 'subscribe'>('')
   const [error, setError] = useState('')
+  const [appWebhook, setAppWebhook] = useState<AppWebhookReport | null>(null)
 
   useEffect(() => {
     setReport(account.connection ?? health?.connection ?? null)
   }, [account, health])
 
+  useEffect(() => {
+    let active = true
+    accountsApi.appWebhook(account.id).then((r) => { if (active) setAppWebhook(r) }).catch(() => { if (active) setAppWebhook(null) })
+    return () => { active = false }
+  }, [account.id])
+
   const run = async (subscribe: boolean) => {
     setBusy(subscribe ? 'subscribe' : 'check')
     setError('')
     try {
-      setReport(await accountsApi.connectionCheck(account.id, subscribe))
+      const next = await accountsApi.connectionCheck(account.id, subscribe)
+      setReport(next)
+      if (next.appWebhook) setAppWebhook(next.appWebhook)
     } catch (err) {
       setError(err instanceof Error ? err.message : '接続チェックに失敗しました')
     } finally {
@@ -80,6 +91,7 @@ function AccountCard({ account, health, isOwner }: { account: IgAccountSummary; 
     }
   }
 
+  const warning = webhookWarning(report, appWebhook, health?.last_webhook_event_at ?? null)
   const name = account.username ? `@${account.username}` : account.igUserId
   return (
     <section className="bg-kumo-base rounded-xl border border-kumo-line p-5">
@@ -111,6 +123,16 @@ function AccountCard({ account, health, isOwner }: { account: IgAccountSummary; 
           </button>
         </div>
       </div>
+      {warning && (
+        <div role="alert" className={`mb-3 rounded-lg border p-3 text-sm ${warning.level === 'warn' ? 'border-red-300 bg-red-50 text-red-800' : 'border-amber-300 bg-amber-50 text-amber-900'}`}>
+          <div className="font-semibold">⚠️ {warning.title}</div>
+          <ul className="mt-1 text-xs space-y-0.5">
+            <li>{warning.accountLine}</li>
+            <li>{warning.appLine}</li>
+          </ul>
+          <p className="mt-1.5 text-xs">{warning.action}</p>
+        </div>
+      )}
       {!isOwner && <p className="text-[11px] text-kumo-subtle mb-2">※ 再チェック・購読のやり直しはオーナー権限が必要です。</p>}
       {error && <p role="alert" className="mb-2 text-xs text-red-600">{error}</p>}
       <div className="grid gap-4 md:grid-cols-2">
