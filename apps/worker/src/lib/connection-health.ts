@@ -10,6 +10,7 @@ import { signatureFailures1h, signatureSuccesses1h, signatureLastAt } from './he
 import { parseConnectionReport, loadConnectionReport, saveConnectionReport, type ConnectionReport } from './account-connection.js';
 import { loadTokenDebug, type TokenDebugInfo } from './token-debug.js';
 import { checkAppWebhook, type AppWebhookReport, APP_SUBSCRIPTION_FIELDS } from './app-webhook.js';
+import { APP_SECRET_LOCATION } from './account-input.js';
 import { getDeliveryWindowJst } from './delivery-window.js';
 
 export type CheckStatus = 'ok' | 'warn' | 'fail' | 'unknown' | 'manual';
@@ -79,14 +80,14 @@ export async function runConnectionHealth(
   checks.push({
     id: 'ig.secrets.present',
     status: hasAppSecret ? 'ok' : 'fail',
-    summary: hasAppSecret ? 'App Secret は登録されています' : 'App Secret が未登録のため、Webhook 署名を検証できません（全イベント拒否）',
+    summary: hasAppSecret ? 'App Secret は登録されています' : `App Secret が未登録のため、Webhook 署名を検証できません（全イベント拒否）。場所: ${APP_SECRET_LOCATION}`,
     evidence: { hasAppSecret, hasVerifyToken },
     nextAction: hasAppSecret
       ? undefined
       : action('handoff', 'App Secret をアカウントに登録する', {
           tool: 'update_account_credentials',
           args: { accountId, fields: ['appSecret', 'verifyToken'] },
-          docs: 'Meta アプリ > 設定 > ベーシック > app secret',
+          docs: `Meta アプリ > ${APP_SECRET_LOCATION}`,
         }),
   });
 
@@ -110,7 +111,7 @@ export async function runConnectionHealth(
       ? action('handoff', 'App Secret を登録・差し替える', {
           tool: 'update_account_credentials',
           args: { accountId, fields: ['appSecret'] },
-          docs: 'Meta アプリ > 設定 > ベーシック > app secret',
+          docs: `Meta アプリ > ${APP_SECRET_LOCATION}`,
         })
       : undefined,
   });
@@ -170,7 +171,7 @@ export async function runConnectionHealth(
           args: { accountId, fields: ['accessToken'] },
         })
       : expiryStatus === 'unknown'
-        ? action('handoff', 'App Secret を登録すると debug_token で期限を判定できます', {
+        ? action('handoff', `App Secret を登録すると debug_token で期限を判定できます（場所: ${APP_SECRET_LOCATION}）`, {
             tool: 'update_account_credentials',
             args: { accountId, fields: ['appSecret'] },
           })
@@ -222,7 +223,7 @@ export async function runConnectionHealth(
         ? action('human_console', '別アプリの Webhook が設定されています。上書きはしないので Meta の App Dashboard で確認・修正してください', { docs: 'Meta アプリ > Webhooks > 設定' })
         : action('approve', 'この Worker の Webhook 購読を設定する', { tool: 'fix_app_webhook', args: { accountId } })
       : appWebhook.status === 'unknown'
-        ? action('handoff', 'App Secret を登録するとアプリ側の購読を確認できます', {
+        ? action('handoff', `App Secret を登録するとアプリ側の購読を確認できます（場所: ${APP_SECRET_LOCATION}）`, {
             tool: 'update_account_credentials',
             args: { accountId, fields: ['appSecret'] },
           })

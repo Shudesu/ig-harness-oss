@@ -8,18 +8,48 @@
  * rest in Japanese with the next step.
  */
 
+/** Zero-width / BOM / soft-hyphen characters that ride along when pasting from web pages. */
+const INVISIBLE = /[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u00AD\uFEFF]/g;
+/** Remove invisible characters (full-width space and newlines are covered by \s). */
+export function stripInvisible(value: string): string {
+  return value.replace(INVISIBLE, '');
+}
+
+/**
+ * App Secret: hex string, so every whitespace/invisible char is dropped.
+ * undefined = untouched; null / blank = clear (kept as null).
+ */
+export function normalizeAppSecret(value: unknown): unknown {
+  if (value === undefined || value === null) return value;
+  if (typeof value !== 'string') return value;
+  const cleaned = stripInvisible(value).replace(/\s+/g, '').replace(/^["'`“”‘’]+|["'`“”‘’]+$/g, '');
+  return cleaned === '' ? null : cleaned;
+}
+
+/**
+ * Verify Token: user-chosen string, so only the edges (incl. full-width space,
+ * newline) and invisible characters are removed; inner spaces are kept.
+ */
+export function normalizeVerifyToken(value: unknown): unknown {
+  if (value === undefined || value === null) return value;
+  if (typeof value !== 'string') return value;
+  const cleaned = stripInvisible(value).trim();
+  return cleaned === '' ? null : cleaned;
+}
+
 /** Strip whitespace/newlines, wrapping quotes and a "Bearer " prefix from a pasted token. */
 export function normalizeAccessToken(value: unknown): unknown {
   if (typeof value !== 'string') return value;
+  const cleanedValue = stripInvisible(value);
   const unwrap = (token: string) => token.trim().replace(/^["'`“”‘’]+|["'`“”‘’]+$/g, '').trim();
-  return unwrap(unwrap(value).replace(/^bearer\s+/i, '')).replace(/\s+/g, '');
+  return unwrap(unwrap(cleanedValue).replace(/^bearer\s+/i, '')).replace(/\s+/g, '');
 }
 
 /** Full-width digits to ASCII, drop spaces; blank becomes undefined (= auto-detect). */
 export function normalizeIgUserId(value: unknown): unknown {
   if (value === undefined || value === null) return undefined;
   if (typeof value !== 'string') return value;
-  const ascii = value.replace(/[０-９]/g, (d) => String.fromCharCode(d.charCodeAt(0) - 0xfee0)).replace(/\s+/g, '');
+  const ascii = stripInvisible(value).replace(/[０-９]/g, (d) => String.fromCharCode(d.charCodeAt(0) - 0xfee0)).replace(/\s+/g, '');
   return ascii === '' ? undefined : ascii;
 }
 
@@ -30,6 +60,10 @@ export function igUserIdProblem(value: unknown): string | null {
     return 'IG User ID には数字のIDを入力してください（@ユーザー名ではありません）。分からない場合は空欄のままにすると、トークンから自動取得します。';
   return 'IG User ID は数字のみで入力してください。分からない場合は空欄のままにすると、トークンから自動取得します。';
 }
+
+/** Where to find the App Secret in the Meta dashboard (T-927 #13). */
+export const APP_SECRET_LOCATION = 'Meta アプリのダッシュボード → ユースケース → Instagram の API 設定 画面上部の「Instagram app secret」（Instagram ログインの場合）、または Facebook ログイン（統合ログイン）の場合は アプリの設定 → ベーシック → アプリシークレット（「表示」を押すとコピーできます）';
+export const APP_SECRET_MISSING_MESSAGE = `App Secret が未設定です。${APP_SECRET_LOCATION}を確認し、「別 Meta App を使う場合」の App Secret 欄に入力してください。`;
 
 export const TOKEN_REQUIRED_MESSAGE = 'アクセストークンを入力してください（IGAA… または EAA… で始まる文字列）。';
 export const TOKEN_TOO_LONG_MESSAGE = 'アクセストークンが長すぎます。余計な文字が混ざっていないか確認して、トークンだけを貼り付け直してください。';
@@ -57,7 +91,7 @@ export function translateValidationError(message: string, replace = false): stri
   if (message.startsWith('No Instagram professional account was found')) return 'このトークンから Instagram プロアカウントが見つかりませんでした。IG User ID（数字）を入力するか、Instagram ビジネスアカウントとの紐付けを確認してください。';
   if (message.startsWith('This token can see')) return `このトークンは複数の Instagram アカウントを参照できます。接続したいアカウントの IG User ID（数字）を入力してください。（${message.split(': ').slice(1).join(': ')}）`;
   if (message === 'Token belongs to a different Instagram user_id') return replace ? '更新するアカウントのアクセストークンを貼り付けてください。既存の資格情報はそのまま保持されています。' : 'このトークンは、入力した IG User ID とは別のアカウントのものです。IG User ID を空欄にするか、正しいIDに直してください。';
-  if (message.startsWith('Instagram App Secret is required')) return 'App Secret が必要です。「別 Meta App を使う場合」に App Secret を入力してください。';
+  if (message.startsWith('Instagram App Secret is required')) return APP_SECRET_MISSING_MESSAGE;
   if (message.startsWith('Instagram Login token did not return') || message.startsWith('Facebook Login token could not read')) return 'トークンからアカウント情報（ID・ユーザー名）を取得できませんでした。トークンの種類（Instagram ログイン / 統合ログイン）と権限を確認してください。';
   if (message.startsWith('The linked Facebook Page did not return')) return '紐付いた Facebook ページのアクセストークンを取得できませんでした。pages_show_list / pages_manage_metadata 権限と、ページの管理権限を確認してください。';
   return message;

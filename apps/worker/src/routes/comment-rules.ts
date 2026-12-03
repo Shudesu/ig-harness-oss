@@ -22,6 +22,39 @@ function readReplyMode(value: unknown): { ok: true; value: 'thread' | 'mention' 
 
 const commentRules = new Hono<Env>();
 
+/**
+ * MCP `create_comment_rule` / SDK `CreateCommentRuleInput` send
+ * { postId, triggerType: 'keyword'|'any_comment', keywords[], action, actionValue, isActive }.
+ * The table stores { mediaId, matchType, keyword, responseType, responseBody }.
+ * Translate the former into the latter (T-927 #16). Only `send_dm` can be
+ * expressed by comment_rules; add_tag / enroll_scenario are rejected clearly.
+ */
+export function translateSdkCommentRule(body: Record<string, unknown>): { ok: true; body: Record<string, unknown>; isActive?: boolean } | { ok: false; error: string } {
+  if (body.action === undefined || body.responseType !== undefined) return { ok: true, body };
+  if (body.action !== 'send_dm') {
+    return { ok: false, error: `action '${String(body.action)}' is not supported by comment rules yet. Use action 'send_dm' (or create the rule from the admin UI).` };
+  }
+  if (typeof body.actionValue !== 'string' || !body.actionValue.trim()) return { ok: false, error: "actionValue (the DM text) is required when action is 'send_dm'" };
+  const keywords = Array.isArray(body.keywords) ? body.keywords.filter((k): k is string => typeof k === 'string' && k.trim() !== '').map((k) => k.trim()) : [];
+  const anyComment = body.triggerType === 'any_comment' || (body.triggerType !== 'keyword' && keywords.length === 0);
+  if (!anyComment && keywords.length === 0) return { ok: false, error: "keywords is required when triggerType is 'keyword'" };
+  const escape = (k: string) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const translated: Record<string, unknown> = {
+    name: body.name,
+    triggerType: 'comment',
+    mediaId: typeof body.postId === 'string' && body.postId ? body.postId : body.mediaId,
+    matchType: anyComment ? 'any_comment' : keywords.length === 1 ? 'contains' : 'regex',
+    keyword: anyComment ? undefined : keywords.length === 1 ? keywords[0] : keywords.map(escape).join('|'),
+    responseType: 'text',
+    responseBody: { text: body.actionValue },
+    delaySeconds: body.delaySeconds,
+    replyText: body.replyText,
+    replyComment: body.replyComment,
+    replyMode: body.replyMode,
+  };
+  return { ok: true, body: translated, isActive: typeof body.isActive === 'boolean' ? body.isActive : undefined };
+}
+
 interface CommentRuleRow {
   id: string;
   name: string;
@@ -106,7 +139,10 @@ commentRules.post('/api/comment-rules', async (c) => {
   try {
     const account = await resolveAccount(c);
     if (!account) return c.json({ success: false, error: 'account not found' }, 404);
-    const body = await c.req.json<{
+    const rawBody = await c.req.json<Record<string, unknown>>();
+    const translated = translateSdkCommentRule(rawBody);
+    if (!translated.ok) return c.json({ success: false, error: translated.error }, 400);
+    const body = translated.body as {
       name: string;
       triggerType?: string;
       mediaId?: string;
@@ -118,7 +154,7 @@ commentRules.post('/api/comment-rules', async (c) => {
       replyText?: string | null;
       replyComment?: string | null;
       replyMode?: string;
-    }>();
+    };
 
     const replyText = readReplyText(body);
     if (!replyText.ok) return c.json({ success: false, error: replyText.error }, 400);
@@ -137,7 +173,7 @@ commentRules.post('/api/comment-rules', async (c) => {
     const inserted = await c.env.DB
       .prepare(
         `INSERT INTO comment_rules (name, trigger_type, media_id, keyword, match_type, response_type, response_body, delay_seconds, reply_text, reply_mode, is_active, account_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?) RETURNING id`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
       )
       .bind(
         body.name,
@@ -150,6 +186,7 @@ commentRules.post('/api/comment-rules', async (c) => {
         body.delaySeconds || 0,
         replyText.value ?? null,
         replyMode.value ?? 'thread',
+        translated.isActive === false ? 0 : 1,
         account.id,
         now,
         now,

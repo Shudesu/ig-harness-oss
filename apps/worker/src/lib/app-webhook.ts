@@ -2,8 +2,21 @@
 // (GET/POST https://graph.facebook.com/{version}/{app-id}/subscriptions).
 // The account-side subscribed_apps check lives in account-connection.ts —
 // both sides must be configured before Meta delivers any event.
+//
+// Why the app side matters (T-927 #15): in the Meta dashboard the Webhooks
+// "フィールド" switches (comments / messages / ...) start OFF, so an account can
+// be subscribed (subscribed_apps) and still receive nothing. The app-level
+// field subscription is readable via GET /{app-id}/subscriptions with an app
+// access token ("{app-id}|{app-secret}"). Official docs:
+//   https://developers.facebook.com/docs/graph-api/reference/app/subscriptions
+//   https://developers.facebook.com/docs/graph-api/webhooks/subscriptions-edge
+// The docs show `data[].object / callback_url / active / fields`. Whether an
+// Instagram-Login-only app returns its `instagram` object here is not
+// documented explicitly, so an Instagram-Login-only app may legitimately show
+// no objects here; the UI therefore tells the operator to confirm by eye too.
 import type { CredentialEnv } from './credential-crypto.js';
 import { readAppSecret } from './credential-crypto.js';
+import { APP_SECRET_LOCATION } from './account-input.js';
 import { loadTokenDebug } from './token-debug.js';
 
 /** Fields the app-side instagram (or page) object subscription should carry. */
@@ -108,7 +121,7 @@ export async function checkAppWebhook(
   if (!appId || !appSecret) {
     return {
       checkedAt, status: 'unknown', appId, callbackUrl: null, objects: [], missingFields: [], callbackMatches: null,
-      message: 'App ID / App Secret が無いため、アプリ側の Webhook 設定を読み取れません。App Secret を登録し（必要なら IG_APP_ID も設定し）、再チェックしてください。',
+      message: `App ID / App Secret が無いため、アプリ側の Webhook 設定を自動判定できません。App Secret（場所: ${APP_SECRET_LOCATION}）を登録し（必要なら IG_APP_ID も設定し）、再チェックしてください。`,
     };
   }
   try {

@@ -20,7 +20,7 @@ import { releaseCloudManagement } from '../lib/cloud-connect.js';
 import { loadTokenDebug } from '../lib/token-debug.js';
 import { checkAppWebhook, fixAppWebhook } from '../lib/app-webhook.js';
 import { recordDeliveryFailure } from '../lib/delivery-failures.js';
-import { normalizeAccessToken, normalizeIgUserId, igUserIdProblem, tokenValidationMessage, translateValidationError, TOKEN_REQUIRED_MESSAGE, TOKEN_TOO_LONG_MESSAGE, META_UNREACHABLE_MESSAGE } from '../lib/account-input.js';
+import { normalizeAccessToken, normalizeIgUserId, normalizeAppSecret, normalizeVerifyToken, igUserIdProblem, tokenValidationMessage, translateValidationError, TOKEN_REQUIRED_MESSAGE, TOKEN_TOO_LONG_MESSAGE, META_UNREACHABLE_MESSAGE } from '../lib/account-input.js';
 
 import type { Env } from '../index.js';
 
@@ -109,6 +109,8 @@ accounts.post('/api/accounts', requireRole('owner'), async (c) => {
     if (body.subscribeWebhooks !== undefined && typeof body.subscribeWebhooks !== 'boolean') return c.json({ success: false, error: 'subscribeWebhooks must be a boolean' }, 400);
     body.accessToken = normalizeAccessToken(body.accessToken) as string | undefined;
     body.igUserId = normalizeIgUserId(body.igUserId) as string | undefined;
+    body.appSecret = normalizeAppSecret(body.appSecret) as string | null | undefined;
+    body.verifyToken = normalizeVerifyToken(body.verifyToken) as string | null | undefined;
     if (typeof body.accessToken !== 'string' || !body.accessToken) return c.json({ success: false, error: TOKEN_REQUIRED_MESSAGE }, 400);
     if (body.accessToken.length > 8192) return c.json({ success: false, error: TOKEN_TOO_LONG_MESSAGE }, 400);
     const idProblem = igUserIdProblem(body.igUserId);
@@ -161,6 +163,9 @@ accounts.patch('/api/accounts/:id', requireRole('owner'), async (c) => {
       isActive?: boolean;
       connectionType?: string;
     }>();
+
+    body.appSecret = normalizeAppSecret(body.appSecret) as string | null | undefined;
+    body.verifyToken = normalizeVerifyToken(body.verifyToken) as string | null | undefined;
 
     const existing = await getIgAccountById(c.env.DB, id);
     if (!existing) {
@@ -257,7 +262,10 @@ accounts.post('/api/accounts/:id/connection-check', requireRole('owner'), async 
   if (body.subscribe !== undefined && typeof body.subscribe !== 'boolean') return c.json({ success: false, error: 'subscribe must be a boolean' }, 400);
   const report = await runConnectionCheck(c.env, account, body.subscribe === true);
   if (!report) return c.json({ success: false, error: '接続チェックを実行できませんでした（失敗ログを確認してください）' }, 502);
-  return c.json({ success: true, data: report });
+  // T-927 #15: also return the Meta-app-side field subscription (a different
+  // thing from the account's subscribed_apps). Additive field; never fails the check.
+  const appWebhook = await checkAppWebhook(c.env, c.env.DB, account).catch(() => null);
+  return c.json({ success: true, data: { ...report, appWebhook } });
 });
 
 // POST /api/accounts/:id/subscribe-webhooks - subscribe the account to this
