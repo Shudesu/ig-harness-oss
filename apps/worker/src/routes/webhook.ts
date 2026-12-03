@@ -92,6 +92,8 @@ webhook.get('/webhook', async (c) => {
 
 // POST /webhook — Instagram webhook events
 webhook.post('/webhook', async (c) => {
+  // Taken before any await: the stop switch is judged from receipt, not insert.
+  const receivedAt = new Date().toISOString();
   const rawBody = await c.req.text();
   const signature = c.req.header('X-Hub-Signature-256') ?? '';
   const db = c.env.DB;
@@ -153,7 +155,7 @@ webhook.post('/webhook', async (c) => {
     ];
     // Acknowledge only after durable ingestion succeeds. A D1 error returns
     // non-2xx and Meta can retry; previously accepted events deduplicate.
-    await queueWebhookEvents(db, account.id, events);
+    await queueWebhookEvents(db, account.id, events, receivedAt);
     c.executionCtx.waitUntil(recordWebhookReceived(db, account.id).catch(() => {}));
     accepted.push(account);
   }
@@ -250,9 +252,10 @@ export async function getOrRefreshFollower(db: D1Database, client: InstagramClie
 }
 
 /** CONNECT: handshake, data only (nothing is sent): link the follower to the
- *  LINE uid carried by the tracked link. `initialOnly` is for late deliveries,
- *  which must not replace a link that may be newer than the message. */
-async function recordConnectLink(db: D1Database, text: string, followerId: number | string, initialOnly = false): Promise<'linked' | 'no_uid' | 'invalid'> {
+ *  LINE uid carried by the tracked link. A CONNECT: older than the one already
+ *  applied never replaces it. `initialOnly` is for late deliveries, which must
+ *  not replace a link that may be newer than the message. */
+async function recordConnectLink(db: D1Database, text: string, followerId: number | string, timestamp: number, initialOnly = false): Promise<'linked' | 'superseded' | 'no_uid' | 'invalid'> {
   const token = text.slice(8).trim();
   // Look up token in tracked_links (ref_code = token, destination contains uid)
   const link = await db
@@ -263,11 +266,16 @@ async function recordConnectLink(db: D1Database, text: string, followerId: numbe
   // Extract uid from destination URL
   const uid = new URL(link.destination_url).searchParams.get('uid');
   if (!uid) return 'no_uid';
-  await db
-    .prepare(`UPDATE followers SET external_user_id = ?, updated_at = datetime('now') WHERE id = ?${initialOnly ? ' AND external_user_id IS NULL' : ''}`)
-    .bind(uid, followerId)
-    .run();
-  return 'linked';
+  const sentAt = Number.isFinite(timestamp) && timestamp > 0 ? Math.min(timestamp, Date.now()) : Date.now();
+  // The ordering is checked inside the update so concurrent drains cannot slip between.
+  const metadata = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+  const updated = await db
+    .prepare(`UPDATE followers SET external_user_id = ?, metadata = json_set(${metadata}, '$.connect_sent_at', ?), updated_at = datetime('now')
+      WHERE id = ? AND COALESCE(json_extract(${metadata}, '$.connect_sent_at'), 0) <= ?${initialOnly ? ' AND external_user_id IS NULL' : ''}
+      RETURNING id`)
+    .bind(uid, sentAt, followerId, sentAt)
+    .first();
+  return updated ? 'linked' : 'superseded';
 }
 
 export async function handleMessagingEvent(
@@ -303,7 +311,7 @@ export async function handleMessagingEvent(
     // The queue payload is cleared after this, so an account link must not be
     // lost just because no confirmation DM can be sent.
     const text = event.message?.quick_reply?.payload ?? event.message?.text ?? '';
-    if (!observeOnly && text.startsWith('CONNECT:')) await recordConnectLink(db, text, follower.id, true);
+    if (!observeOnly && text.startsWith('CONNECT:')) await recordConnectLink(db, text, follower.id, event.timestamp, true);
     return;
   }
   // Operator stop switch: inbound bookkeeping above still runs, but no
@@ -413,13 +421,7 @@ export async function handleMessagingEvent(
 
     // Check LINE Harness UUID linkage token
     if (incomingText.startsWith('CONNECT:')) {
-      // A held message can be drained after a newer one from the same follower
-      // (concurrent drains); it must not replace a link that may be newer.
-      const superseded = receivedWhilePaused && !!await db
-        .prepare('SELECT 1 FROM followers WHERE id = ? AND julianday(last_inbound_at) > julianday(?)')
-        .bind(follower.id, new Date(event.timestamp || Date.now()).toISOString())
-        .first();
-      const result = await recordConnectLink(db, incomingText, follower.id, superseded);
+      const result = await recordConnectLink(db, incomingText, follower.id, event.timestamp);
       // CONNECT: is an account-linking handshake, not marketing automation:
       // the link itself is always recorded, but the confirmation DM is an
       // outbound send and is dropped while paused — never queued, so it cannot

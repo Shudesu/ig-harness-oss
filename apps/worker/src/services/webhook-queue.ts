@@ -15,9 +15,8 @@ export async function eventKey(kind: string, value: Record<string, any>): Promis
   return null;
 }
 
-export async function queueWebhookEvents(db: D1Database, accountId: string, events: Array<{ kind: string; value: Record<string, any> }>): Promise<void> {
+export async function queueWebhookEvents(db: D1Database, accountId: string, events: Array<{ kind: string; value: Record<string, any> }>, receivedAt = new Date().toISOString()): Promise<void> {
   const statements: D1PreparedStatement[] = [];
-  const startedAt = new Date().toISOString();
   for (const event of events) {
     const key = await eventKey(event.kind, event.value);
     if (!key) continue;
@@ -27,8 +26,8 @@ export async function queueWebhookEvents(db: D1Database, accountId: string, even
       ?, 'pending', ?)`)
       .bind(accountId, key, event.kind,
         // Decided atomically with the insert: paused now, or resumed since this
-        // delivery started being queued (the resume sweep could not see it yet).
-        OUTBOUND_PAUSED_KEY, OUTBOUND_RESUMED_AT_KEY, startedAt,
+        // delivery was received (the resume sweep could not see it yet).
+        OUTBOUND_PAUSED_KEY, OUTBOUND_RESUMED_AT_KEY, receivedAt,
         JSON.stringify({ ...event.value, [RECEIVED_WHILE_PAUSED_KEY]: true }), JSON.stringify(event.value),
         event.value.sender?.id ?? event.value.from?.id ?? event.value.mentioned_user_id ?? null, new Date().toISOString()));
   }
@@ -44,11 +43,14 @@ export async function drainWebhookEvents(db: D1Database, accountId: string, hand
   const deadline = Date.now() + 15_000;
   for (const event of events.results) {
     if (Date.now() >= deadline) break;
-    const claim = await db.prepare(`UPDATE webhook_events SET status='processing', started_at=? WHERE account_id=? AND event_key=? AND status='pending' AND NOT EXISTS (SELECT 1 FROM data_deletion_locks WHERE account_id=?) RETURNING payload`)
-      .bind(new Date().toISOString(), accountId, event.event_key, accountId).first<{ payload: string }>();
+    const claim = await db.prepare(`UPDATE webhook_events SET status='processing', started_at=?,
+      payload=CASE WHEN EXISTS (SELECT 1 FROM integration_settings WHERE key=? AND value='1') THEN json_set(payload,'$.${RECEIVED_WHILE_PAUSED_KEY}',json('true')) ELSE payload END
+      WHERE account_id=? AND event_key=? AND status='pending' AND NOT EXISTS (SELECT 1 FROM data_deletion_locks WHERE account_id=?) RETURNING payload`)
+      .bind(new Date().toISOString(), OUTBOUND_PAUSED_KEY, accountId, event.event_key, accountId).first<{ payload: string }>();
     if (!claim) continue;
     try {
-      // Use the claimed payload: a resume may have marked the row after the select.
+      // Use the claimed payload: it is marked if sending was paused at claim time,
+      // or if a resume marked the row after the select.
       await handle({ ...event, payload: claim.payload });
       await db.prepare("UPDATE webhook_events SET status='completed', payload=NULL, finished_at=? WHERE account_id=? AND event_key=?")
         .bind(new Date().toISOString(), accountId, event.event_key).run();

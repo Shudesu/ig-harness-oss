@@ -271,14 +271,15 @@ describe('outbound stop switch (U22) — batch processors', () => {
     });
 
     it.each([
-        ['keeps a newer link when an older held CONNECT: is drained late', 60_000, 'line-new'],
-        ['applies a held CONNECT: that is still the latest message', -60_000, 'line-held'],
-    ])('%s', async (_name, lastInboundOffset, expected) => {
+        ['keeps a newer CONNECT: link when an older held one is drained late', 60_000, 'line-new'],
+        ['applies a held CONNECT: even when an ordinary newer DM was handled first', -60_000, 'line-held'],
+    ])('%s', async (_name, linkOffset, expected) => {
         const { sqlite, db } = await testDatabase();
         databases.push(sqlite);
         sqlite.exec(`INSERT INTO ig_accounts(id,ig_user_id,access_token,is_default,created_at,updated_at) VALUES('a','111','test',1,'2026-01-01','2026-01-01')`);
         const sentAt = Date.now() - 120_000;
-        sqlite.prepare("INSERT INTO followers(id,igsid,account_id,last_inbound_at,external_user_id) VALUES(1,'u1','a',?,'line-new')").run(new Date(sentAt + lastInboundOffset).toISOString());
+        sqlite.prepare("INSERT INTO followers(id,igsid,account_id,last_inbound_at,external_user_id,metadata) VALUES(1,'u1','a',?,'line-new',?)")
+            .run(new Date().toISOString(), JSON.stringify({ connect_sent_at: sentAt + linkOffset }));
         sqlite.prepare("INSERT INTO tracked_links(name,ref_code,destination_url) VALUES('l','tok','https://x.example/?uid=line-held')").run();
         await setOutboundPaused(db, true);
         const { queueWebhookEvents } = await import('../webhook-queue.js');
@@ -290,6 +291,33 @@ describe('outbound stop switch (U22) — batch processors', () => {
         await processQueuedWebhooks(db, client as any, account as any);
         expect(sqlite.prepare('SELECT external_user_id FROM followers').get()).toMatchObject({ external_user_id: expected });
         expect(client.sendText).not.toHaveBeenCalled();
+    });
+
+    it('stays silent for an event claimed while paused even if sending resumes before it is handled', async () => {
+        const { sqlite, db } = await testDatabase();
+        databases.push(sqlite);
+        const { queueWebhookEvents, drainWebhookEvents } = await import('../webhook-queue.js');
+        await queueWebhookEvents(db, 'a', [{ kind: 'comments', value: { id: 'c1', text: 'guide' } }]);
+        await setOutboundPaused(db, true);
+        const payloads: string[] = [];
+        await drainWebhookEvents(db, 'a', async (event) => {
+            await setOutboundPaused(db, false);
+            payloads.push(event.payload);
+        });
+        expect(payloads).toHaveLength(1);
+        expect(JSON.parse(payloads[0])).toMatchObject({ _receivedWhilePaused: true });
+    });
+
+    it('holds a webhook received while paused even if sending resumes before it is queued', async () => {
+        const { sqlite, db } = await testDatabase();
+        databases.push(sqlite);
+        await setOutboundPaused(db, true);
+        const receivedAt = new Date().toISOString();
+        await setOutboundPaused(db, false);
+        const { queueWebhookEvents } = await import('../webhook-queue.js');
+        await queueWebhookEvents(db, 'a', [{ kind: 'comments', value: { id: 'c1', text: 'guide' } }], receivedAt);
+        const row = sqlite.prepare('SELECT payload FROM webhook_events').get() as { payload: string };
+        expect(JSON.parse(row.payload)).toMatchObject({ _receivedWhilePaused: true });
     });
 
     it('keeps an auto-hidden comment received while paused in the conversation history', async () => {
