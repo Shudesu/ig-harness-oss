@@ -76,6 +76,19 @@ it('does not burn the token on HEAD', async () => {
   expect((await sso(token)).status).toBe(302);
 });
 
+it('refuses speculative GETs without burning the token or issuing cookies', async () => {
+  const { sso, request, sqlite } = await fixture({ ASSETS: {} });
+  const token = await signAdminSsoToken(SECRET, claims());
+  const url = `/admin/sso?token=${encodeURIComponent(token)}`;
+  const speculative: Array<[string, string]> = [['Sec-Purpose', 'prefetch;prerender'], ['Purpose', 'prefetch'], ['X-Purpose', 'preview'], ['X-Moz', 'prefetch']];
+  for (const header of speculative) {
+    const r = await request(url, { headers: [header] });
+    expect(r.status).toBe(403); expect(cookiesOf(r)).toHaveLength(0);
+  }
+  expect(sqlite.prepare('SELECT COUNT(*) n FROM admin_sso_jti').get()).toMatchObject({ n: 0 });
+  expect((await sso(token)).status).toBe(302);
+});
+
 it('only honours allowlisted destinations and never an arbitrary redirect target', async () => {
   const { sso } = await fixture({ ASSETS: {} });
   expect((await sso(await signAdminSsoToken(SECRET, claims()), '&destination=connect')).headers.get('Location')).toBe('/settings');

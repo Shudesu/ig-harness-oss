@@ -24,6 +24,11 @@ adminSso.get('/admin/sso', async (c) => {
   if (c.req.method !== 'GET') return c.body(null, 200);
   const denied = (reason: string) => { console.error(`[admin-sso] rejected: ${reason}`); return c.html(DENIED, 403); };
 
+  // Neither may a speculative GET (browser prefetch / prerender): refuse it untouched,
+  // so the real navigation still finds the token unused.
+  const purpose = ['Sec-Purpose', 'Purpose', 'X-Purpose', 'X-Moz'].map((h) => c.req.header(h) ?? '').join(' ');
+  if (/prefetch|prerender|preview/i.test(purpose)) return denied('speculative_request');
+
   const secret = c.env.ADMIN_SSO_SECRET ?? '';
   const token = c.req.query('token') ?? '';
   if (secret.length < ADMIN_SSO_MIN_SECRET_LENGTH || !c.env.API_KEY) return denied('sso_not_configured');
