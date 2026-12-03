@@ -45,7 +45,7 @@ export class InstagramHarness {
     const http = new HttpClient({
       baseUrl: apiUrl,
       apiKey: config.apiKey,
-      timeout: config.timeout ?? 30_000,
+      timeout: config.timeout,
       accountId: config.accountId,
     })
 

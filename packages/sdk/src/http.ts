@@ -3,7 +3,8 @@ import { InstagramHarnessError } from './errors.js'
 interface HttpClientConfig {
   baseUrl: string
   apiKey: string
-  timeout: number
+  /** Caller-chosen deadline; undefined = per-request default (30s unless the endpoint asks for more). */
+  timeout?: number
   /** Scope every request to this IG account (multi-account deploys). */
   accountId?: string
 }
@@ -11,7 +12,7 @@ interface HttpClientConfig {
 export class HttpClient {
   private readonly baseUrl: string
   private readonly apiKey: string
-  private readonly timeout: number
+  private readonly timeout?: number
   private readonly accountId?: string
 
   constructor(config: HttpClientConfig) {
@@ -25,9 +26,9 @@ export class HttpClient {
     return this.request<T>('GET', path)
   }
 
-  /** minTimeoutMs raises (never lowers) the deadline for slow endpoints. */
-  async post<T = unknown>(path: string, body?: unknown, options: { minTimeoutMs?: number } = {}): Promise<T> {
-    return this.request<T>('POST', path, body, options.minTimeoutMs)
+  /** defaultTimeoutMs is the deadline for slow endpoints when the caller configured none. */
+  async post<T = unknown>(path: string, body?: unknown, options: { defaultTimeoutMs?: number } = {}): Promise<T> {
+    return this.request<T>('POST', path, body, options.defaultTimeoutMs)
   }
 
   async put<T = unknown>(path: string, body?: unknown): Promise<T> {
@@ -42,7 +43,7 @@ export class HttpClient {
     return this.request<T>('DELETE', path)
   }
 
-  private async request<T>(method: string, path: string, body?: unknown, minTimeoutMs = 0): Promise<T> {
+  private async request<T>(method: string, path: string, body?: unknown, defaultTimeoutMs = 30_000): Promise<T> {
     const scopedPath = this.accountId
       ? `${path}${path.includes('?') ? '&' : '?'}account_id=${encodeURIComponent(this.accountId)}`
       : path
@@ -55,7 +56,7 @@ export class HttpClient {
     const options: RequestInit = {
       method,
       headers,
-      signal: AbortSignal.timeout(Math.max(this.timeout, minTimeoutMs)),
+      signal: AbortSignal.timeout(this.timeout ?? defaultTimeoutMs),
     }
 
     if (body !== undefined) {

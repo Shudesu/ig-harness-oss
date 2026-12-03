@@ -77,7 +77,7 @@ export async function checkAccountConnection(client: ConnectionClient, opts: { s
     const failures = (subscribeError ? [subscribeError, error] : [error]).map(failed);
     const failure = failures.find((f) => f.state !== 'unknown') ?? failures[0];
     // Nothing was read: do not list the initial required fields as confirmed gaps.
-    report.webhook = { ...report.webhook, ...failure, ...(failure.state === 'unknown' ? { missingFields: [] } : {}) };
+    report.webhook = { ...report.webhook, ...failure, missingFields: [] };
   }
 
   try { await client.probeConversations(); report.permissions.messages = { state: 'ok' }; }

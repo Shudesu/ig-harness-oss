@@ -232,7 +232,7 @@ describe('connection-type aware required webhook fields', () => {
     client.subscribeApp.mockRejectedValue(new InstagramTransportError(true));
     client.getSubscribedFields.mockResolvedValueOnce([]).mockRejectedValue(new InstagramApiError('x', 403, 200));
     const report = await checkAccountConnection(client, { subscribe: true });
-    expect(report.webhook.state).toBe('missing');
+    expect(report.webhook).toMatchObject({ state: 'missing', missingFields: [] });
     expect(report.inconclusive).toBe(false);
   });
 });

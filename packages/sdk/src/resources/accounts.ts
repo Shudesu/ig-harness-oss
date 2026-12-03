@@ -17,7 +17,7 @@ export class AccountsResource {
   }
 
   async add(input: AddIgAccountInput): Promise<IgAccount & { verification?: string }> {
-    const res = await this.http.post<ApiResponse<IgAccount & { verification?: string }>>('/api/accounts', input, { minTimeoutMs: CONNECTION_CHECK_DEADLINE_MS })
+    const res = await this.http.post<ApiResponse<IgAccount & { verification?: string }>>('/api/accounts', input, { defaultTimeoutMs: CONNECTION_CHECK_DEADLINE_MS })
     return res.data
   }
 
@@ -39,7 +39,7 @@ export class AccountsResource {
 
   /** Re-run the webhook/permission check; subscribe=true also re-runs subscribed_apps. */
   async checkConnection(id: string, options: { subscribe?: boolean } = {}): Promise<AccountConnectionReport> {
-    const res = await this.http.post<ApiResponse<AccountConnectionReport>>(`/api/accounts/${encodeURIComponent(id)}/connection-check`, { subscribe: options.subscribe === true }, { minTimeoutMs: CONNECTION_CHECK_DEADLINE_MS })
+    const res = await this.http.post<ApiResponse<AccountConnectionReport>>(`/api/accounts/${encodeURIComponent(id)}/connection-check`, { subscribe: options.subscribe === true }, { defaultTimeoutMs: CONNECTION_CHECK_DEADLINE_MS })
     return res.data
   }
 

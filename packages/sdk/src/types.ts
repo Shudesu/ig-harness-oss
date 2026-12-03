@@ -9,7 +9,7 @@ export interface LineHarnessConfig {
 export interface InstagramHarnessConfig {
   apiUrl: string
   apiKey: string
-  timeout?: number  // default: 30000ms
+  timeout?: number  // default: 30000ms (accounts.add / checkConnection: 300000ms)
   /** Scope all SDK calls to this IG account (multi-account deploys). Omit for the default account. */
   accountId?: string
 }
