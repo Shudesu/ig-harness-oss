@@ -1,8 +1,20 @@
 'use client'
 
+import DeliveryStatus from '@/components/delivery-status'
+
 import { useState, useEffect, useCallback } from 'react'
-import type { CommentRule, MatchType, ResponseType } from '@ig-harness/shared'
-import { api, postsApi, type MediaItem } from '@/lib/api'
+import type { MatchType, ResponseType } from '@ig-harness/shared'
+import {
+  api,
+  postsApi,
+  COMMENT_REPLY_MODE_LABELS,
+  type MediaItem,
+  type CommentRuleApi as CommentRule,
+  type CommentRuleInput,
+  type CommentRuleDelivery,
+  type CommentReplyMode,
+} from '@/lib/api'
+import { metaErrorHint, formatDateTime } from '@/lib/meta-errors'
 import Header from '@/components/layout/header'
 import MediaPickerModal from '@/components/media-picker-modal'
 
@@ -41,7 +53,7 @@ function MediaIdPicker({ mediaId, onChange }: { mediaId: string; onChange: (id: 
         <button
           type="button"
           onClick={() => setOpen(true)}
-          className="w-full flex items-center justify-center gap-2 border border-dashed border-gray-300 rounded-lg px-3 py-3 text-sm text-gray-500 hover:border-[#E1306C] hover:text-[#E1306C]"
+          className="w-full flex items-center justify-center gap-2 border border-dashed border-kumo-line rounded-lg px-3 py-3 text-sm text-kumo-subtle hover:border-[#E1306C] hover:text-[#E1306C]"
         >
           <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 6v6m0 0v6m0-6h6m-6 0H6" />
@@ -59,31 +71,31 @@ function MediaIdPicker({ mediaId, onChange }: { mediaId: string; onChange: (id: 
 
   return (
     <>
-      <div className="flex items-center gap-3 border border-gray-200 rounded-lg p-2 bg-gray-50">
-        <div className="w-14 h-14 bg-gray-200 rounded overflow-hidden shrink-0">
+      <div className="flex items-center gap-3 border border-kumo-line rounded-lg p-2 bg-kumo-canvas">
+        <div className="w-14 h-14 bg-kumo-fill rounded overflow-hidden shrink-0">
           {preview?.thumbnail_url || preview?.media_url ? (
             // eslint-disable-next-line @next/next/no-img-element
             <img src={preview.thumbnail_url || preview.media_url} alt="" className="w-full h-full object-cover" />
           ) : null}
         </div>
         <div className="flex-1 min-w-0">
-          <div className="text-xs text-gray-700 line-clamp-2">
+          <div className="text-xs text-kumo-default line-clamp-2">
             {preview?.caption?.slice(0, 80) ?? '(選択済み — キャプションを取得中)'}
           </div>
-          <div className="text-[10px] text-gray-400 font-mono mt-0.5 truncate">{mediaId}</div>
+          <div className="text-[10px] text-kumo-subtle font-mono mt-0.5 truncate">{mediaId}</div>
         </div>
         <div className="flex gap-1 shrink-0">
           <button
             type="button"
             onClick={() => setOpen(true)}
-            className="px-2 py-1 text-xs border border-gray-200 rounded hover:bg-white"
+            className="px-2 py-1 text-xs border border-kumo-line rounded hover:bg-kumo-base"
           >
             変更
           </button>
           <button
             type="button"
             onClick={() => onChange('')}
-            className="px-2 py-1 text-xs text-red-500 border border-gray-200 rounded hover:bg-red-50"
+            className="px-2 py-1 text-xs text-red-500 border border-kumo-line rounded hover:bg-red-50"
           >
             解除
           </button>
@@ -121,10 +133,130 @@ interface FormState {
   /** Remembered so the toggle can restore the user's previous choice. */
   previousMatchType: Exclude<MatchType, 'any_comment'>
   responseType: ResponseType
-  replyText: string
-  dmResponseText: string
+  responseText: string
   delaySeconds: number
   isActive: boolean
+  /** Public comment reply text. '' = no public reply. */
+  replyText: string
+  /** When true, send null so the worker uses its default public reply. */
+  replyUseDefault: boolean
+  replyMode: CommentReplyMode
+}
+
+const DEFAULT_REPLY_PREVIEW = '@{{username}} コメントありがとう！📩 DMを送りました！'
+
+const DELIVERY_STATUS_LABELS: Record<string, string> = {
+  sent: '送信済み',
+  pending: '送信待ち',
+  processing: '処理中',
+  failed: '失敗',
+  skipped: '対象外',
+  uncertain: '要確認',
+}
+
+const DELIVERY_REASON_LABELS: Record<string, string> = {
+  window_closed: '24時間の送信枠外',
+  standby: '他のアプリが応答を担当',
+  private_reply_standby: '他のアプリが応答を担当',
+  rate_limited: 'Metaの制限により待機中',
+  outcome_unknown: '送信結果の確認が必要',
+  private_reply_outcome_unknown: '送信結果の確認が必要',
+  interrupted: '処理停止後の結果確認が必要',
+  public_reply_failed: '公開コメントの返信に失敗',
+  private_reply_expired: 'コメントから7日を超過',
+  private_reply_already_sent: 'このコメントには送信済み',
+  live_comment_not_supported: 'Liveコメントは未対応',
+}
+
+function describeError(code: number | null | undefined, message: string | null | undefined): string | null {
+  if ((code === null || code === undefined) && !message) return null
+  const hint = metaErrorHint(code)
+  const parts: string[] = []
+  if (code !== null && code !== undefined) parts.push(`Metaコード ${code}`)
+  if (hint) parts.push(hint)
+  if (message) parts.push(`（${message}）`)
+  return parts.join(' ')
+}
+
+function RecentDeliveries({ refreshKey }: { refreshKey: number }) {
+  const [rows, setRows] = useState<CommentRuleDelivery[] | null>(null)
+  const [error, setError] = useState('')
+  const [tick, setTick] = useState(0)
+  useEffect(() => {
+    let active = true
+    setError('')
+    api.commentRules
+      .deliveries()
+      .then((res) => { if (active) setRows(res.data ?? []) })
+      .catch(() => { if (active) setError('配信履歴を取得できませんでした') })
+    return () => { active = false }
+  }, [refreshKey, tick])
+
+  return (
+    <section className="mt-8 bg-kumo-base rounded-lg border border-kumo-line p-5">
+      <div className="flex items-center justify-between mb-3">
+        <h2 className="text-sm font-semibold text-kumo-default">最近の配信結果</h2>
+        <button type="button" className="text-xs underline text-kumo-subtle" onClick={() => setTick((n) => n + 1)}>更新</button>
+      </div>
+      {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
+      {rows === null && !error ? (
+        <p className="text-sm text-kumo-subtle">読み込み中...</p>
+      ) : rows && rows.length === 0 ? (
+        <p className="text-sm text-kumo-subtle">まだ配信履歴はありません</p>
+      ) : rows ? (
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="text-left text-[11px] text-kumo-subtle border-b border-kumo-line">
+                <th className="py-2 pr-3 font-medium">日時</th>
+                <th className="py-2 pr-3 font-medium">相手</th>
+                <th className="py-2 pr-3 font-medium">DM</th>
+                <th className="py-2 pr-3 font-medium">公開返信</th>
+                <th className="py-2 font-medium">エラー内容</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => {
+                const dmError = describeError(row.errorCode, row.errorMessage)
+                const replyError = describeError(row.publicReplyErrorCode, row.publicReplyErrorMessage)
+                return (
+                  <tr key={String(row.id)} className="border-b border-kumo-line align-top">
+                    <td className="py-2 pr-3 text-xs text-kumo-subtle whitespace-nowrap">{formatDateTime(row.createdAt)}</td>
+                    <td className="py-2 pr-3 text-xs">{row.username ? `@${row.username}` : '—'}</td>
+                    <td className="py-2 pr-3 text-xs whitespace-nowrap">
+                      <span className={row.status === 'sent' ? 'text-green-700' : row.status === 'failed' ? 'text-red-600' : 'text-kumo-default'}>
+                        {DELIVERY_STATUS_LABELS[row.status] ?? row.status}
+                      </span>
+                      {row.reason && (
+                        <div className="text-[11px] text-kumo-subtle">{DELIVERY_REASON_LABELS[row.reason] ?? row.reason}</div>
+                      )}
+                    </td>
+                    <td className="py-2 pr-3 text-xs whitespace-nowrap">
+                      {row.publicReplyStatus === 'sent' ? (
+                        <span className="text-green-700">✅ 返信済み</span>
+                      ) : row.publicReplyStatus === 'failed' ? (
+                        <span className="text-red-600">❌ 失敗</span>
+                      ) : (
+                        <span className="text-kumo-subtle">—</span>
+                      )}
+                      {row.replyMode && (
+                        <div className="text-[11px] text-kumo-subtle">{COMMENT_REPLY_MODE_LABELS[row.replyMode] ?? row.replyMode}</div>
+                      )}
+                    </td>
+                    <td className="py-2 text-xs text-kumo-default">
+                      {dmError && <div><span className="text-kumo-subtle">DM: </span>{dmError}</div>}
+                      {replyError && <div><span className="text-kumo-subtle">公開返信: </span>{replyError}</div>}
+                      {!dmError && !replyError && <span className="text-kumo-subtle">—</span>}
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+    </section>
+  )
 }
 
 const DEFAULT_FORM: FormState = {
@@ -134,10 +266,12 @@ const DEFAULT_FORM: FormState = {
   matchType: 'contains',
   previousMatchType: 'contains',
   responseType: 'text',
-  replyText: '',
-  dmResponseText: '',
+  responseText: '',
   delaySeconds: 0,
   isActive: true,
+  replyText: '',
+  replyUseDefault: true,
+  replyMode: 'thread',
 }
 
 export default function CommentRulesPage() {
@@ -149,6 +283,7 @@ export default function CommentRulesPage() {
   const [form, setForm] = useState<FormState>(DEFAULT_FORM)
   const [saving, setSaving] = useState(false)
   const [formError, setFormError] = useState('')
+  const [deliveryRefresh, setDeliveryRefresh] = useState(0)
 
   const loadRules = useCallback(async () => {
     setLoading(true)
@@ -188,12 +323,14 @@ export default function CommentRulesPage() {
           ? 'contains'
           : (rule.matchType as Exclude<MatchType, 'any_comment'>),
       responseType: rule.responseType,
-      replyText: rule.replyText || '',
-      dmResponseText: rule.responseType === 'image'
+      responseText: rule.responseType === 'image'
         ? (rule.responseBody as { url?: string }).url || ''
         : (rule.responseBody as { text?: string }).text || '',
       delaySeconds: rule.delaySeconds,
       isActive: rule.isActive,
+      replyText: rule.replyText ?? '',
+      replyUseDefault: rule.replyText === null || rule.replyText === undefined,
+      replyMode: rule.replyMode === 'mention' ? 'mention' : 'thread',
     })
     setFormError('')
     setShowForm(true)
@@ -210,8 +347,14 @@ export default function CommentRulesPage() {
       setFormError('キーワードを入力するか、「すべてのコメントに反応」を ON にしてください')
       return
     }
-    if (!form.dmResponseText.trim()) {
-      setFormError(form.responseType === 'image' ? 'DMで送る画像URLを入力してください' : 'DMで送るテキストを入力してください')
+    // The worker rejects an empty DM or a non-https image only when a comment
+    // arrives, so catch both before the rule is saved.
+    if (!form.responseText.trim()) {
+      setFormError(form.responseType === 'image' ? 'DMで送る画像URLを入力してください' : 'DM本文を入力してください')
+      return
+    }
+    if (form.responseType === 'image' && !form.responseText.startsWith('https://')) {
+      setFormError('画像URLは https:// で始まるものを入力してください')
       return
     }
     setSaving(true)
@@ -221,26 +364,27 @@ export default function CommentRulesPage() {
     let responseBody: Record<string, unknown>
     switch (form.responseType) {
       case 'text':
-        responseBody = { text: form.dmResponseText }
+        responseBody = { text: form.responseText }
         break
       case 'image':
-        responseBody = { url: form.dmResponseText }
+        responseBody = { url: form.responseText }
         break
       default:
         // template / quick_reply: store raw text as placeholder
-        responseBody = { text: form.dmResponseText }
+        responseBody = { text: form.responseText }
     }
 
-    const payload: Omit<CommentRule, 'id' | 'createdAt' | 'updatedAt'> = {
+    const payload: CommentRuleInput = {
       name: form.name,
       mediaId: form.mediaId || null,
       keyword: form.keyword || null,
       matchType: form.matchType,
       responseType: form.responseType,
       responseBody,
-      replyText: form.replyText,
       delaySeconds: form.delaySeconds,
       isActive: form.isActive,
+      replyText: form.replyUseDefault ? null : form.replyText.trim(),
+      replyMode: form.replyMode,
     }
 
     try {
@@ -255,6 +399,7 @@ export default function CommentRulesPage() {
         setForm(DEFAULT_FORM)
         setEditingId(null)
         loadRules()
+        setDeliveryRefresh((n) => n + 1)
       } else {
         setFormError(res.error || '保存に失敗しました')
       }
@@ -299,6 +444,7 @@ export default function CommentRulesPage() {
           </button>
         }
       />
+      <div className="px-4 py-3"><DeliveryStatus /></div>
 
       {error && (
         <div className="mb-4 p-4 bg-red-50 border border-red-200 rounded-lg text-red-700 text-sm">{error}</div>
@@ -306,28 +452,28 @@ export default function CommentRulesPage() {
 
       {/* Create / Edit form */}
       {showForm && (
-        <div className="mb-6 bg-white rounded-lg shadow-sm border border-gray-200 p-6">
-          <h2 className="text-sm font-semibold text-gray-800 mb-4">
+        <div className="mb-6 bg-kumo-base rounded-lg shadow-sm border border-kumo-line p-6">
+          <h2 className="text-sm font-semibold text-kumo-default mb-4">
             {editingId ? 'ルールを編集' : '新規ルールを作成'}
           </h2>
           <div className="space-y-4 max-w-lg">
             <div>
-              <label className="block text-xs font-medium text-gray-600 mb-1">ルール名 <span className="text-red-500">*</span></label>
+              <label className="block text-xs font-medium text-kumo-subtle mb-1">ルール名 <span className="text-red-500">*</span></label>
               <input
                 type="text"
-                className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-orange-400"
+                className="w-full border border-kumo-line rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-orange-400"
                 placeholder="例: 価格問い合わせ自動返信"
                 value={form.name}
                 onChange={(e) => setForm({ ...form, name: e.target.value })}
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-gray-600 mb-1">対象投稿 (省略可)</label>
+              <label className="block text-xs font-medium text-kumo-subtle mb-1">対象投稿 (省略可)</label>
               <MediaIdPicker
                 mediaId={form.mediaId}
                 onChange={(id) => setForm({ ...form, mediaId: id })}
               />
-              <p className="mt-1 text-[11px] text-gray-400">
+              <p className="mt-1 text-[11px] text-kumo-subtle">
                 省略時: すべての投稿への該当キーワードコメントに反応
               </p>
             </div>
@@ -335,7 +481,7 @@ export default function CommentRulesPage() {
               <label className="flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
-                  className="w-4 h-4 rounded border-gray-300"
+                  className="w-4 h-4 rounded border-kumo-line"
                   checked={form.matchType === 'any_comment'}
                   onChange={(e) =>
                     setForm((f) => {
@@ -358,30 +504,30 @@ export default function CommentRulesPage() {
                     })
                   }
                 />
-                <span className="text-xs text-gray-700">
+                <span className="text-xs text-kumo-default">
                   🎯 すべてのコメントに反応（キーワード不要）
                 </span>
               </label>
-              <p className="ml-6 mt-1 text-[11px] text-gray-400">
+              <p className="ml-6 mt-1 text-[11px] text-kumo-subtle">
                 対象投稿が指定されていれば、その投稿への全コメント。未指定なら全投稿の全コメント
               </p>
             </div>
             {form.matchType !== 'any_comment' && (
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-gray-600 mb-1">キーワード</label>
+                  <label className="block text-xs font-medium text-kumo-subtle mb-1">キーワード</label>
                   <input
                     type="text"
-                    className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-orange-400"
+                    className="w-full border border-kumo-line rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-orange-400"
                     placeholder="例: 価格"
                     value={form.keyword}
                     onChange={(e) => setForm({ ...form, keyword: e.target.value })}
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-gray-600 mb-1">マッチタイプ</label>
+                  <label className="block text-xs font-medium text-kumo-subtle mb-1">マッチタイプ</label>
                   <select
-                    className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-orange-400 bg-white"
+                    className="w-full border border-kumo-line rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-orange-400 bg-kumo-base"
                     value={form.matchType}
                     onChange={(e) => setForm({ ...form, matchType: e.target.value as MatchType })}
                   >
@@ -393,19 +539,9 @@ export default function CommentRulesPage() {
               </div>
             )}
             <div>
-              <label className="block text-xs font-medium text-gray-600 mb-1">公開コメント返信 (省略可)</label>
-              <textarea
-                className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-orange-400 resize-none"
-                rows={2}
-                placeholder="例: @{{username}} コメントありがとうございます"
-                value={form.replyText}
-                onChange={(e) => setForm({ ...form, replyText: e.target.value })}
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-gray-600 mb-1">レスポンスタイプ</label>
+              <label className="block text-xs font-medium text-kumo-subtle mb-1">レスポンスタイプ</label>
               <select
-                className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-orange-400 bg-white"
+                className="w-full border border-kumo-line rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-orange-400 bg-kumo-base"
                 value={form.responseType}
                 onChange={(e) => setForm({ ...form, responseType: e.target.value as ResponseType })}
               >
@@ -415,33 +551,79 @@ export default function CommentRulesPage() {
               </select>
             </div>
             <div>
-              <label className="block text-xs font-medium text-gray-600 mb-1">
-                {form.responseType === 'image' ? 'DMで送る画像URL' : 'DMで送るテキスト'}
+              <label className="block text-xs font-medium text-kumo-subtle mb-1">
+                {form.responseType === 'image' ? 'DMで送る画像URL' : 'DM本文（相手のDMに届く）'}
               </label>
               {form.responseType === 'text' ? (
                 <textarea
-                  className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-orange-400 resize-none"
+                  className="w-full border border-kumo-line rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-orange-400 resize-none"
                   rows={3}
-                  placeholder="DMで送信するメッセージを入力"
-                  value={form.dmResponseText}
-                  onChange={(e) => setForm({ ...form, dmResponseText: e.target.value })}
+                  placeholder="DMで送るメッセージを入力"
+                  value={form.responseText}
+                  onChange={(e) => setForm({ ...form, responseText: e.target.value })}
                 />
               ) : (
                 <input
                   type="url"
-                  className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-orange-400"
+                  className="w-full border border-kumo-line rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-orange-400"
                   placeholder="https://example.com/image.jpg"
-                  value={form.dmResponseText}
-                  onChange={(e) => setForm({ ...form, dmResponseText: e.target.value })}
+                  value={form.responseText}
+                  onChange={(e) => setForm({ ...form, responseText: e.target.value })}
                 />
               )}
             </div>
+            <div className="rounded-lg border border-kumo-line p-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <label htmlFor="ruleReplyText" className="block text-xs font-medium text-kumo-subtle">公開返信文（コメント欄に表示）</label>
+                <label className="flex items-center gap-1.5 text-xs text-kumo-default cursor-pointer">
+                  <input
+                    type="checkbox"
+                    className="w-4 h-4 rounded border-kumo-line"
+                    checked={form.replyUseDefault}
+                    onChange={(e) => setForm({ ...form, replyUseDefault: e.target.checked })}
+                  />
+                  既定文を使う
+                </label>
+              </div>
+              {form.replyUseDefault ? (
+                <p className="text-xs text-kumo-subtle bg-kumo-canvas border border-kumo-line rounded px-3 py-2">
+                  既定文: {DEFAULT_REPLY_PREVIEW}
+                </p>
+              ) : (
+                <textarea
+                  id="ruleReplyText"
+                  className="w-full border border-kumo-line rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-orange-400 resize-none"
+                  rows={2}
+                  placeholder="空欄なら公開返信しません（例: @{{username}} DM送ったよ📩）"
+                  value={form.replyText}
+                  onChange={(e) => setForm({ ...form, replyText: e.target.value })}
+                />
+              )}
+              {!form.replyUseDefault && !form.replyText.trim() && (
+                <p className="text-[11px] text-amber-700">空欄のため公開返信はしません（DMのみ）</p>
+              )}
+              <div>
+                <label htmlFor="ruleReplyMode" className="block text-xs font-medium text-kumo-subtle mb-1">返信方法</label>
+                <select
+                  id="ruleReplyMode"
+                  className="w-full border border-kumo-line rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-orange-400 bg-kumo-base"
+                  value={form.replyMode}
+                  onChange={(e) => setForm({ ...form, replyMode: e.target.value === 'mention' ? 'mention' : 'thread' })}
+                >
+                  <option value="thread">{COMMENT_REPLY_MODE_LABELS.thread}</option>
+                  <option value="mention">{COMMENT_REPLY_MODE_LABELS.mention}</option>
+                </select>
+                <p className="mt-1 text-[11px] text-kumo-subtle">
+                  <code className="font-mono">{'{{username}}'}</code> でコメントした人のユーザー名を差し込めます。自分が所有・管理するアカウントなら Standard Access で動作。他人のアカウントを扱う場合のみ App Review（Advanced Access）が必要。
+                </p>
+              </div>
+            </div>
             <div>
-              <label className="block text-xs font-medium text-gray-600 mb-1">遅延 (秒)</label>
+              <label className="block text-xs font-medium text-kumo-subtle mb-1">遅延 (秒)</label>
               <input
                 type="number"
                 min={0}
-                className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-orange-400"
+                className="w-full border border-kumo-line rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-orange-400"
                 value={form.delaySeconds}
                 onChange={(e) => setForm({ ...form, delaySeconds: Number(e.target.value) })}
               />
@@ -452,9 +634,9 @@ export default function CommentRulesPage() {
                 id="ruleIsActive"
                 checked={form.isActive}
                 onChange={(e) => setForm({ ...form, isActive: e.target.checked })}
-                className="w-4 h-4 rounded border-gray-300"
+                className="w-4 h-4 rounded border-kumo-line"
               />
-              <label htmlFor="ruleIsActive" className="text-sm text-gray-600">作成後すぐに有効にする</label>
+              <label htmlFor="ruleIsActive" className="text-sm text-kumo-subtle">作成後すぐに有効にする</label>
             </div>
 
             {formError && <p className="text-xs text-red-600">{formError}</p>}
@@ -470,7 +652,7 @@ export default function CommentRulesPage() {
               </button>
               <button
                 onClick={() => { setShowForm(false); setEditingId(null); setFormError('') }}
-                className="px-4 py-2 min-h-[44px] text-sm font-medium text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-lg transition-colors"
+                className="px-4 py-2 min-h-[44px] text-sm font-medium text-kumo-subtle bg-kumo-tint hover:bg-kumo-fill rounded-lg transition-colors"
               >
                 キャンセル
               </button>
@@ -483,19 +665,19 @@ export default function CommentRulesPage() {
       {loading ? (
         <div className="space-y-3">
           {[...Array(3)].map((_, i) => (
-            <div key={i} className="bg-white rounded-lg border border-gray-200 p-5 animate-pulse space-y-3">
-              <div className="h-4 bg-gray-200 rounded w-1/2" />
-              <div className="h-3 bg-gray-100 rounded w-3/4" />
+            <div key={i} className="bg-kumo-base rounded-lg border border-kumo-line p-5 animate-pulse space-y-3">
+              <div className="h-4 bg-kumo-fill rounded w-1/2" />
+              <div className="h-3 bg-kumo-tint rounded w-3/4" />
             </div>
           ))}
         </div>
       ) : rules.length === 0 ? (
-        <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-12 text-center">
+        <div className="bg-kumo-base rounded-lg shadow-sm border border-kumo-line p-12 text-center">
           <svg className="w-12 h-12 text-gray-300 mx-auto mb-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5}
               d="M7 8h10M7 12h4m1 8l-4-4H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-3l-4 4z" />
           </svg>
-          <p className="text-gray-500 text-sm">コメントルールがありません</p>
+          <p className="text-kumo-subtle text-sm">コメントルールがありません</p>
           <button
             onClick={openCreate}
             className="mt-3 text-sm font-medium hover:opacity-80 transition-opacity"
@@ -509,28 +691,32 @@ export default function CommentRulesPage() {
           {rules.map((rule) => (
             <div
               key={rule.id}
-              className="bg-white rounded-lg border border-gray-200 p-5 flex items-start justify-between gap-4"
+              className="bg-kumo-base rounded-lg border border-kumo-line p-5 flex items-start justify-between gap-4"
             >
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-2 mb-1.5">
-                  <h3 className="text-sm font-semibold text-gray-900 truncate">{rule.name}</h3>
+                  <h3 className="text-sm font-semibold text-kumo-default truncate">{rule.name}</h3>
                   <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium ${
-                    rule.isActive ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-500'
+                    rule.isActive ? 'bg-green-100 text-green-700' : 'bg-kumo-tint text-kumo-subtle'
                   }`}>
                     {rule.isActive ? 'ON' : 'OFF'}
                   </span>
                 </div>
-                <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-gray-500">
+                <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-kumo-subtle">
                   {rule.matchType === 'any_comment' ? (
                     <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-pink-100 text-pink-700 text-[11px] font-medium">
                       🎯 すべてのコメント
                     </span>
                   ) : rule.keyword ? (
-                    <span>キーワード: <span className="font-medium text-gray-700">{rule.keyword}</span> ({MATCH_TYPE_LABELS[rule.matchType]})</span>
+                    <span>キーワード: <span className="font-medium text-kumo-default">{rule.keyword}</span> ({MATCH_TYPE_LABELS[rule.matchType]})</span>
                   ) : null}
-                  <span>返信タイプ: <span className="font-medium text-gray-700">{RESPONSE_TYPE_LABELS[rule.responseType]}</span></span>
+                  <span>DM: <span className="font-medium text-kumo-default">{RESPONSE_TYPE_LABELS[rule.responseType]}</span></span>
+                  <span>公開返信: <span className="font-medium text-kumo-default">
+                    {rule.replyText === '' ? 'しない' : rule.replyText == null ? '既定文' : 'カスタム'}
+                    {rule.replyText !== '' && `（${COMMENT_REPLY_MODE_LABELS[rule.replyMode === 'mention' ? 'mention' : 'thread']}）`}
+                  </span></span>
                   {rule.delaySeconds > 0 && (
-                    <span>遅延: <span className="font-medium text-gray-700">{rule.delaySeconds}秒</span></span>
+                    <span>遅延: <span className="font-medium text-kumo-default">{rule.delaySeconds}秒</span></span>
                   )}
                 </div>
               </div>
@@ -544,14 +730,14 @@ export default function CommentRulesPage() {
                   title={rule.isActive ? '無効にする' : '有効にする'}
                 >
                   <span
-                    className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                    className={`inline-block h-4 w-4 transform rounded-full bg-kumo-base shadow transition-transform ${
                       rule.isActive ? 'translate-x-6' : 'translate-x-1'
                     }`}
                   />
                 </button>
                 <button
                   onClick={() => openEdit(rule)}
-                  className="p-2 rounded-lg text-gray-400 hover:text-gray-600 hover:bg-gray-100 transition-colors"
+                  className="p-2 rounded-lg text-kumo-subtle hover:text-kumo-subtle hover:bg-kumo-tint transition-colors"
                   title="編集"
                 >
                   <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -561,7 +747,7 @@ export default function CommentRulesPage() {
                 </button>
                 <button
                   onClick={() => handleDelete(String(rule.id))}
-                  className="p-2 rounded-lg text-gray-400 hover:text-red-500 hover:bg-red-50 transition-colors"
+                  className="p-2 rounded-lg text-kumo-subtle hover:text-red-500 hover:bg-red-50 transition-colors"
                   title="削除"
                 >
                   <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -574,6 +760,7 @@ export default function CommentRulesPage() {
           ))}
         </div>
       )}
+      <RecentDeliveries refreshKey={deliveryRefresh} />
     </div>
   )
 }

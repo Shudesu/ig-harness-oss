@@ -1,145 +1,39 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-
-vi.mock('@ig-harness/db', async (importOriginal) => {
-  const original = await importOriginal<typeof import('@ig-harness/db')>();
-  return {
-    ...original,
-    upsertFriend: vi.fn().mockResolvedValue({ id: 7, igsid: 'commenter-1' }),
-    getScenarios: vi.fn().mockResolvedValue([]),
-  };
-});
-
-vi.mock('../../services/engagement-gate.js', () => ({
-  triggerGateForComment: vi.fn().mockResolvedValue(false),
-  triggerGateForDmKeyword: vi.fn().mockResolvedValue(false),
-  triggerGateForStoryMention: vi.fn().mockResolvedValue(false),
-  handleFollowCheckPostback: vi.fn().mockResolvedValue(undefined),
-  processFollowupDrip: vi.fn().mockResolvedValue({ sent: 0, skipped: 0 }),
-}));
-
+import { describe, expect, it } from 'vitest';
 import { handleCommentEvent } from '../webhook.js';
+import { gateFixture } from '../../test-utils/gate-fixture.js';
 
-function createDb(rule: Record<string, unknown>, logged: unknown[][] = []): D1Database {
-  return {
-    prepare(sql: string) {
-      return {
-        bind(...args: unknown[]) {
-          logged.push([sql, ...args]);
-          return this;
-        },
-        all: async () => ({ results: sql.includes('FROM comment_rules') ? [rule] : [] }),
-        first: async () => null,
-        run: async () => ({ meta: {} }),
-      };
-    },
-  } as unknown as D1Database;
+// Issue #15: reply_text is the public reply, response_body is the DM.
+async function runRule(replyText: string | null) {
+    const f = await gateFixture();
+    f.sqlite.prepare("INSERT INTO comment_rules(name,keyword,match_type,response_type,response_body,reply_text,account_id) VALUES('r','price','contains','text',?,?,'a')")
+        .run(JSON.stringify({ text: 'Private offer for {{username}}' }), replyText);
+    await handleCommentEvent(f.db, f.client as any, {
+        id: 'comment-1',
+        text: 'PRICE please',
+        from: { id: 'user-1', username: 'person' },
+        media: { id: 'media-1' },
+        created_time: new Date(Date.now() - 1000).toISOString(),
+    }, '111', undefined, undefined, 'a');
+    const job = f.sqlite.prepare('SELECT body,reply_text FROM comment_rule_jobs').get() as { body: string; reply_text: string | null };
+    f.sqlite.close();
+    return { dm: JSON.parse(job.body), publicReply: job.reply_text };
 }
 
-function createIgClient() {
-  return {
-    getUserProfile: vi.fn().mockResolvedValue({}),
-    replyToComment: vi.fn().mockResolvedValue(undefined),
-    sendText: vi.fn().mockResolvedValue(undefined),
-  };
-}
+describe('comment rule webhook: public reply / DM separation', () => {
+    it('queues reply_text as the public reply and response_body as the DM', async () => {
+        expect(await runRule('@{{username}} public acknowledgement')).toEqual({
+            dm: { text: 'Private offer for person' },
+            publicReply: '@person public acknowledgement',
+        });
+    });
 
-const comment = {
-  id: 'comment-1',
-  text: 'PRICE please',
-  from: { id: 'commenter-1', username: 'alice' },
-  media: { id: 'media-1' },
-  created_time: '2026-08-30T00:00:00Z',
-};
+    it('queues no public reply when it is blank', async () => {
+        expect((await runRule('')).publicReply).toBeNull();
+    });
 
-describe('comment rule public reply / DM separation', () => {
-  beforeEach(() => vi.clearAllMocks());
-
-  it('uses reply_text publicly and response_body only for the DM', async () => {
-    const rule = {
-      id: 'rule-1',
-      keyword: 'price',
-      match_type: 'contains',
-      media_id: null,
-      response_type: 'text',
-      response_body: JSON.stringify({ text: 'Private offer for {{username}}' }),
-      reply_text: '@{{username}} public acknowledgement',
-      delay_seconds: 0,
-    };
-    const logged: unknown[][] = [];
-    const igClient = createIgClient();
-
-    await handleCommentEvent(
-      createDb(rule, logged),
-      igClient as never,
-      comment,
-      'business-account',
-      undefined,
-      undefined,
-      'account-a',
-    );
-
-    expect(igClient.replyToComment).toHaveBeenCalledWith(
-      'comment-1',
-      '@alice public acknowledgement',
-    );
-    expect(igClient.sendText).toHaveBeenCalledWith('commenter-1', 'Private offer for alice');
-    expect(logged.some((call) => call.includes(JSON.stringify({ text: 'Private offer for alice' })))).toBe(true);
-  });
-
-  it('sends DM only when the optional public reply is blank', async () => {
-    const rule = {
-      id: 'rule-2',
-      keyword: '',
-      match_type: 'any_comment',
-      media_id: null,
-      response_type: 'text',
-      response_body: JSON.stringify({ text: 'Private only' }),
-      reply_text: '',
-      delay_seconds: 0,
-    };
-    const igClient = createIgClient();
-
-    await handleCommentEvent(
-      createDb(rule),
-      igClient as never,
-      { ...comment, id: 'comment-2', text: 'hello' },
-      'business-account',
-      undefined,
-      undefined,
-      'account-a',
-    );
-
-    expect(igClient.replyToComment).not.toHaveBeenCalled();
-    expect(igClient.sendText).toHaveBeenCalledWith('commenter-1', 'Private only');
-  });
-
-  it('keeps the legacy default public reply for existing NULL rows', async () => {
-    const rule = {
-      id: 'rule-3',
-      keyword: '',
-      match_type: 'any_comment',
-      media_id: null,
-      response_type: 'text',
-      response_body: JSON.stringify({ text: 'Private legacy DM' }),
-      reply_text: null,
-      delay_seconds: 0,
-    };
-    const igClient = createIgClient();
-
-    await handleCommentEvent(
-      createDb(rule),
-      igClient as never,
-      { ...comment, id: 'comment-3', text: 'hello' },
-      'business-account',
-      undefined,
-      undefined,
-      'account-a',
-    );
-
-    expect(igClient.replyToComment).toHaveBeenCalledWith(
-      'comment-3',
-      expect.stringContaining('@alice'),
-    );
-    expect(igClient.sendText).toHaveBeenCalledWith('commenter-1', 'Private legacy DM');
-  });
+    it('keeps the default public reply for existing NULL rows', async () => {
+        const { publicReply } = await runRule(null);
+        expect(publicReply).toContain('@person');
+        expect(publicReply).not.toContain('Private offer');
+    });
 });

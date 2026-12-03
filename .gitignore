@@ -23,3 +23,14 @@ apps/worker/dist/
 .ig-harness-deployed.json
 .ig-harness-setup.json
 .ig-harness-config.json
+
+node_modules
+
+.backups/
+wrangler.deploy.toml
+
+.mcp.json.backup
+.ig-harness-mcp-clients.json
+
+.pnpm-store/
+.dev.vars*

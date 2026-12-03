@@ -2,10 +2,22 @@
 
 # IG Harness
 
+## アップデート情報
+
+- **2026-11-16** — 統合ログイン（新Metaアプリ、EAAトークン）での登録に対応。コメントへの返信はスレッド返信（`/{comment-id}/replies`）＋DMの自動送信。管理画面は読み込み中も枠を保持し、古い応答を破棄する calm UX に刷新。マイグレーション0025（追加のみ）。
+- **2026-11-15** — リリース 20261115：既読＋入力中の既定ON、移行マニュアル `docs/manual/10-migration.md`。
+- 更新手順は `docs/manual/10-migration.md`。マイグレーションを先に適用してからWorkerを更新します。
+
+
+> **IG→LINE compatibility:** IG→LINE identity linking requires LINE Harness with spec 08 (`igt` support) or later; older LINE Harness will stop linking (links still redirect).
+> IG-side `LINE_HARNESS_LINK_SECRET` must equal LINE-side `IG_HARNESS_LINK_SECRET`; alternatively, use matching `IG_LINK_TOKEN_SECRET` on both sides. Use the same secret mode on both sides.
+
 > ### **[ブラウザでデモを見る](https://shudesu.github.io/ig-harness-oss/)** 👈
 
 Instagram DM の完全オープンソース自動化 / マーケティングオートメーション。**A社 / B社 の無料代替**。
-Cloudflare 無料枠で動く。サーバー代 **0 円**。Claude Code から全操作可能。
+IG Harness本体のソフトウェア利用料は **0円** です。Cloudflareの契約・利用量、独自ドメイン、導入・保守、接続する外部AIサービスの費用は別です。Claude CodeからMCP経由で操作できます。
+
+費用の条件は[開発元の公式料金説明](https://the-harness.com/ig-harness/#costs)で確認できます。[Cloudflare D1の無料プラン](https://developers.cloudflare.com/d1/platform/pricing/)は日次の読み書き上限に達するとクエリがエラーになり、有料プランの超過課金とは挙動が異なります。外部AIを接続する場合は、たとえば[Claudeのプラン・API料金](https://claude.com/pricing)を別に確認してください（2026年9月6日確認）。
 
 ### ▶️ [動画で見る (YouTube)](https://youtu.be/xzEanXQtlO0)
 
@@ -13,7 +25,7 @@ Cloudflare 無料枠で動く。サーバー代 **0 円**。Claude Code から�
 
 > 📖 **セットアップガイド (スクショ付き完全版)**: <https://harness-wiki.pages.dev/article/ig-harness-complete-setup-guide>
 
-**現バージョン**: v0.11.1 ・ MIT License ・ TypeScript / Cloudflare Workers + D1 + R2
+**現バージョン**: v0.12.0 ・ MIT License ・ TypeScript / Cloudflare Workers + D1 + R2
 
 ---
 
@@ -39,7 +51,7 @@ IG Harnessの製品名、開発者、運営法人、公開コード、研究資�
 
 | | A社 | B社 | **IG Harness** |
 |---|---|---|---|
-| 月額 | $15〜 | 1〜3万円 | **0円** |
+| 月額 | $15〜 | 1〜3万円 | **0円（ソフトウェア利用料）** |
 | コメント → DM 自動配布 | ✅ | ✅ | ✅ |
 | フォローゲート（特典配布） | ✅ | ✅ | ✅ |
 | ステップ配信 | ✅ | ✅ | ✅ |
@@ -50,7 +62,7 @@ IG Harnessの製品名、開発者、運営法人、公開コード、研究資�
 | Claude Code (AI) 対応 | ❌ | ❌ | **MCP server 同梱** |
 | LINE 公式アカウント連携 | ❌ | ❌ | **UUID クロスリンク** |
 | マルチアカウント | 別契約 | 別契約 | **標準搭載** |
-| Meta 審査 | 不要 | 不要 | **不要（Standard Access で動作）** |
+| Meta 審査 | 提供元の条件に従う | 提供元の条件に従う | **機能・接続対象・Access Levelにより必要** |
 | ソースコード | 非公開 | 非公開 | **MIT (このリポ)** |
 
 ---
@@ -69,9 +81,9 @@ CLI が以下を全部やる:
 - Worker / 管理画面のデプロイ
 - Instagram プロアカウントの credentials 登録
 - Meta App の Webhook 連携設定の案内（Privacy Policy / Data Deletion / Terms URL を自動表示）
-- 管理画面初回ログイン用 Owner ユーザー作成
+- owner用の環境APIキーを生成（DBへのowner行の作成は不要）
 
-所要時間: 約 5 分。完了すれば管理画面 (`https://<your-name>-admin.pages.dev`) で即運用開始。
+管理画面は完了時に表示されるPages URLです。セットアップ所要時間は権限設定・認証・ビルド環境により異なります。
 
 ### 必要なもの
 
@@ -86,14 +98,14 @@ CLI が以下を全部やる:
 ### エンゲージメント（集客の主力）
 - **エンゲージメントゲート** — A社 スタイルの「コメント → DM → フォロー確認 → 特典配布」ループ。フォロー未完了なら "フォローしてから戻ってきて" DM を送り、フォロー確認後に特典 DM を自動配布
 - **コメント → DM 自動配布** — 特定投稿 / リールへのコメントをトリガーに DM で特典配布（全投稿 or 個別指定）
-- **コメント自動リプライ** — キーワードごとのコメント自動返信（@mention 付きトップレベル投下方式、Standard Access で動作）
+- **コメント自動リプライ** — キーワードごとの返信。ゲートのトップレベル投稿とルールのスレッド返信を扱い、対象アカウントに応じたMeta権限が必要
 - **ストーリーメンション → DM** — メンション検知で自動 DM
 - **DM キーワードトリガー** — 特定キーワードの DM 受信でゲート発火
 
 ### 配信
 - **ステップ配信** — キーワードトリガーで時間差 DM 連続送信
 - **追い DM（フォローアップドリップ）** — 特典配布後に分単位の遅延で最大 3 通まで
-- **一斉配信** — 全フォロワー or タグ絞り込みで DM 一斉送信、予約対応
+- **一斉配信（API/MCP）** — 最終inboundから24時間以内かつ本アプリが応答を担当する相手に限定。タグ絞り込み・予約・宛先別結果に対応
 - **リッチメッセージ** — ボタン付きカード、カルーセル、クイックリプライ
 
 ### CRM
@@ -111,6 +123,8 @@ CLI が以下を全部やる:
 - **複数 Instagram アカウント** を 1 つの Worker / ダッシュボードで管理
 - **アカウント別スコープ** — フォロワー・ゲート・配信をアカウント単位で分離
 - **Webhook ルーティング** — `entry.id` で受信アカウントを自動判定、別 Meta App もマルチシークレット署名検証で対応
+- **統合ログイン対応** — 2026-10 以降の新しい Meta アプリ（`EAA…` トークン / `graph.facebook.com`）と従来の Instagram ログイン（`IGAA…`）を自動判定で併用。既存アカウントは更新後もそのまま動作（移行手順は [docs/manual/10-migration.md](docs/manual/10-migration.md)）
+- **既読＋入力中** — 自動DMの前に既読・入力中を表示（既定 ON、配信ガードレールカードから切替可）
 
 ### 運用監視
 - **`GET /api/health`** — アカウント毎のトークン残日数・API 実叩きの生死（チェックポイント / 凍結検知）・最終 webhook 受信・DM 配信失敗数・cron 死活
@@ -152,13 +166,11 @@ CLI が以下を全部やる:
 
 ## Standard Access の壁について
 
-Instagram Messaging API は、自分が所有・管理するプロアカウントであれば **Standard Access（Meta App Review 不要）** で DM 配信・エンゲージメントゲート・擬似コメント返信まで動作します。
+MetaのStandard/Advanced Accessは、対象のInstagramプロアカウントの所有・管理とApp Dashboardへの登録等で条件が変わります。全機能が無条件に審査不要とは保証しません。トップレベルコメントは審査やpermissionを回避する仕組みではありません。
 
-**Advanced Access（App Review 必須）が要るのは以下のみ**:
-- 親コメント直下にネストされる本物のスレッド型 reply
-- 自分が所有・管理しないアカウント（顧客のアカウント）をホストするマルチテナント運用
+自分が所有・管理し、App Dashboardに登録したプロアカウントのStandard Accessと、他者のアカウントへ提供する際のAdvanced Accessを区別してください。App Review・Business Verification・個別permissionの条件はMetaの現行資料で確認します。
 
-IG Harness のコメント返信は `@mention` 付きトップレベル投下方式で実装されており、Standard Access のまま動きます。
+ゲートはトップレベルのmention、コメントルールはスレッド返信を使用します。どちらもpermissionを回避する仕組みではありません。[Meta API監査の照合](docs/operations/meta-api-audit-20261026.md)に一次資料と今回の判断を記載しています。
 
 ---
 
@@ -166,6 +178,8 @@ IG Harness のコメント返信は `@mention` 付きトップレベル投下方
 
 - [セットアップガイド (動画・YouTube)](https://youtu.be/xzEanXQtlO0)
 - [セットアップガイド (スクショ付き)](https://harness-wiki.pages.dev/article/ig-harness-complete-setup-guide)
+- [統合ログインの手順（新しい Meta アプリ）](docs/manual/09-unified-login.md)
+- [更新手順と移行サポート（2026-11-15 リリース）](docs/manual/10-migration.md)
 - [npm: @ig-harness/sdk](https://www.npmjs.com/package/@ig-harness/sdk)
 - [npm: @ig-harness/mcp-server](https://www.npmjs.com/package/@ig-harness/mcp-server)
 - [npm: create-ig-harness](https://www.npmjs.com/package/create-ig-harness)
@@ -197,3 +211,12 @@ Issue / PR 歓迎。OSS リポへの PR は `Shudesu/ig-harness-oss` (このリ�
 ---
 
 > **IG Harness** by [@Shudesu](https://github.com/Shudesu) — AI ネイティブ時代の OSS Instagram DM 自動化
+
+## 運用上の権限と更新
+
+MCPへowner/adminキーを渡すと、DM送信・一斉配信を含む管理権限を渡します。`IG_HARNESS_READ_ONLY=true` では書き込みツールを登録しません。[MCP設定](docs/manual/08-mcp.md)を確認してください。
+
+管理画面はセットアップが表示するPages URLです。環境API_KEYがownerであり、手動でowner行をINSERTする必要はありません。更新前バックアップ、migration、暗号化鍵、24時間枠、保持期間、ログ、削除受付の運用は [レビュー対応と更新手順](docs/operations/review-remediation.md) にまとめています。脆弱性は [SECURITY.md](SECURITY.md) の非公開窓口へ報告してください。
+
+
+Meta連携はInstagram Login方式です。コメントからの初回DMはprivate reply 1通で、その後の通常DMは相手の応答が必要です。既存の画像・テンプレート・特典内容は返信後まで待機します。登録時に確認するのはtokenのprofile取得とuser_idの一致であり、全permissionの保証ではありません。[Meta監査の照合と移行注意](docs/operations/meta-api-audit-20261026.md)を参照してください。

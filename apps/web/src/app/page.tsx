@@ -1,12 +1,14 @@
 'use client'
 
+import DeliveryStatus from '@/components/delivery-status'
+
 import { useState, useEffect } from 'react'
 import Link from 'next/link'
 import { api } from '@/lib/api'
 
 interface DashboardStats {
   followerCount: number | null
-  dmCountToday: number | null
+  instagramFollowerCount: number | null
   activeCommentRulesCount: number | null
   activeScenariosCount: number | null
 }
@@ -18,18 +20,19 @@ interface StatCardProps {
   icon: React.ReactNode
   href: string
   accentColor?: string
+  note?: string
 }
 
-function StatCard({ title, value, loading, icon, href, accentColor = '#E1306C' }: StatCardProps) {
+function StatCard({ title, value, loading, icon, href, accentColor = '#E1306C', note }: StatCardProps) {
   return (
-    <Link href={href} className="block bg-white rounded-lg shadow-sm border border-gray-200 p-6 hover:shadow-md transition-shadow group">
+    <Link href={href} className="block bg-kumo-base rounded-lg shadow-sm border border-kumo-line p-6 hover:shadow-md transition-shadow group">
       <div className="flex items-start justify-between">
         <div>
-          <p className="text-sm font-medium text-gray-500 mb-2">{title}</p>
+          <p className="text-sm font-medium text-kumo-subtle mb-2">{title}</p>
           {loading ? (
-            <div className="h-8 w-20 bg-gray-100 rounded animate-pulse" />
+            <div className="h-8 w-20 bg-kumo-tint rounded animate-pulse" />
           ) : (
-            <p className="text-3xl font-bold text-gray-900">
+            <p className="text-3xl font-bold text-kumo-default">
               {value !== null ? value.toLocaleString('ja-JP') : '-'}
             </p>
           )}
@@ -41,7 +44,8 @@ function StatCard({ title, value, loading, icon, href, accentColor = '#E1306C' }
           {icon}
         </div>
       </div>
-      <p className="text-xs text-gray-400 mt-3 group-hover:text-pink-600 transition-colors">
+      {note && <p className="text-xs text-kumo-subtle mt-2">{note}</p>}
+      <p className="text-xs text-kumo-subtle mt-3 group-hover:text-pink-600 transition-colors">
         詳細を見る →
       </p>
     </Link>
@@ -51,7 +55,7 @@ function StatCard({ title, value, loading, icon, href, accentColor = '#E1306C' }
 export default function DashboardPage() {
   const [stats, setStats] = useState<DashboardStats>({
     followerCount: null,
-    dmCountToday: null,
+    instagramFollowerCount: null,
     activeCommentRulesCount: null,
     activeScenariosCount: null,
   })
@@ -74,7 +78,11 @@ export default function DashboardPage() {
             followerCountRes.status === 'fulfilled' && followerCountRes.value.success
               ? (followerCountRes.value.data as { count: number }).count
               : null,
-          dmCountToday: null, // Not yet available in API
+          instagramFollowerCount:
+            followerCountRes.status === 'fulfilled' && followerCountRes.value.success
+              ? ((followerCountRes.value.data as { instagramFollowerCount?: number | null })
+                  .instagramFollowerCount ?? null)
+              : null,
           activeCommentRulesCount:
             commentRulesRes.status === 'fulfilled' && commentRulesRes.value.success
               ? (commentRulesRes.value.data as { isActive: boolean }[]).filter((r) => r.isActive).length
@@ -97,8 +105,8 @@ export default function DashboardPage() {
   return (
     <div>
       <div className="mb-6">
-        <h1 className="text-xl sm:text-2xl font-bold text-gray-900">ダッシュボード</h1>
-        <p className="text-sm text-gray-500 mt-1">IG Harness 管理画面</p>
+        <h1 className="text-xl sm:text-2xl font-bold text-kumo-default">ダッシュボード</h1>
+        <p className="text-sm text-kumo-subtle mt-1">IG Harness 管理画面</p>
       </div>
 
       {error && (
@@ -107,14 +115,43 @@ export default function DashboardPage() {
         </div>
       )}
 
+      {/* Update notes (latest first) */}
+      <div className="mb-6 rounded-lg border border-kumo-line bg-kumo-base p-5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 className="text-sm font-bold text-kumo-default">アップデート情報</h2>
+          <a
+            href="https://github.com/Shudesu/ig-harness-oss/blob/main/docs/manual/10-migration.md"
+            target="_blank"
+            rel="noreferrer"
+            className="text-xs text-kumo-subtle underline underline-offset-4"
+          >
+            更新手順（移行マニュアル）↗
+          </a>
+        </div>
+        <ul className="mt-3 space-y-2 text-sm text-kumo-default">
+          <li className="flex flex-wrap gap-x-3">
+            <span className="shrink-0 font-mono text-xs text-kumo-subtle">2026-11-16</span>
+            <span>統合ログイン（新Metaアプリ）での登録に対応。コメントはスレッド返信＋DMの自動返信。管理画面の表示を落ち着かせました（読み込み中も枠を保持、古い応答を破棄）。</span>
+          </li>
+          <li className="flex flex-wrap gap-x-3">
+            <span className="shrink-0 font-mono text-xs text-kumo-subtle">2026-11-15</span>
+            <span>リリース 20261115：既読＋入力中の既定ON、移行マニュアル追加。マイグレーション0025（追加のみ）。</span>
+          </li>
+        </ul>
+        <p className="mt-2 text-xs text-kumo-subtle">更新はマイグレーションを先に適用してからWorkerを更新します。詳細は上の移行マニュアルを参照してください。</p>
+      </div>
+
+      <div className="mb-6"><DeliveryStatus /></div>
+
       {/* Summary cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 mb-8">
         <StatCard
           title="フォロワー数"
-          value={stats.followerCount}
+          value={stats.instagramFollowerCount}
           loading={loading}
           href="/followers"
           accentColor="#E1306C"
+          note="Instagram の実数"
           icon={
             <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
@@ -123,11 +160,12 @@ export default function DashboardPage() {
           }
         />
         <StatCard
-          title="今日のDM数"
-          value={stats.dmCountToday}
+          title="接触ユーザー数"
+          value={stats.followerCount}
           loading={loading}
           href="/followers"
           accentColor="#833AB4"
+          note="コメント・DM等で接触した人数（CRM登録数）"
           icon={
             <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
@@ -164,12 +202,12 @@ export default function DashboardPage() {
       </div>
 
       {/* Quick links */}
-      <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-6">
-        <h2 className="text-sm font-semibold text-gray-800 mb-4">クイックアクション</h2>
+      <div className="bg-kumo-base rounded-lg shadow-sm border border-kumo-line p-6">
+        <h2 className="text-sm font-semibold text-kumo-default mb-4">クイックアクション</h2>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <Link
             href="/followers"
-            className="flex items-center gap-3 p-3 rounded-lg border border-gray-200 hover:border-pink-300 hover:bg-pink-50 transition-colors group"
+            className="flex items-center gap-3 p-3 rounded-lg border border-kumo-line hover:border-pink-300 hover:bg-pink-50 transition-colors group"
           >
             <div className="w-8 h-8 rounded-lg flex items-center justify-center text-white shrink-0" style={{ backgroundColor: '#E1306C' }}>
               <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -178,14 +216,14 @@ export default function DashboardPage() {
               </svg>
             </div>
             <div>
-              <p className="text-sm font-medium text-gray-900 group-hover:text-pink-700 transition-colors">フォロワー管理</p>
-              <p className="text-xs text-gray-400">フォロワー一覧・タグ管理</p>
+              <p className="text-sm font-medium text-kumo-default group-hover:text-pink-700 transition-colors">フォロワー管理</p>
+              <p className="text-xs text-kumo-subtle">フォロワー一覧・タグ管理</p>
             </div>
           </Link>
 
           <Link
             href="/comment-rules"
-            className="flex items-center gap-3 p-3 rounded-lg border border-gray-200 hover:border-orange-300 hover:bg-orange-50 transition-colors group"
+            className="flex items-center gap-3 p-3 rounded-lg border border-kumo-line hover:border-orange-300 hover:bg-orange-50 transition-colors group"
           >
             <div className="w-8 h-8 rounded-lg flex items-center justify-center text-white shrink-0" style={{ backgroundColor: '#F77737' }}>
               <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -194,14 +232,14 @@ export default function DashboardPage() {
               </svg>
             </div>
             <div>
-              <p className="text-sm font-medium text-gray-900 group-hover:text-orange-700 transition-colors">コメントルール</p>
-              <p className="text-xs text-gray-400">コメント自動返信ルールの管理</p>
+              <p className="text-sm font-medium text-kumo-default group-hover:text-orange-700 transition-colors">コメントルール</p>
+              <p className="text-xs text-kumo-subtle">コメント自動返信ルールの管理</p>
             </div>
           </Link>
 
           <Link
             href="/scenarios"
-            className="flex items-center gap-3 p-3 rounded-lg border border-gray-200 hover:border-blue-300 hover:bg-blue-50 transition-colors group"
+            className="flex items-center gap-3 p-3 rounded-lg border border-kumo-line hover:border-blue-300 hover:bg-blue-50 transition-colors group"
           >
             <div className="w-8 h-8 rounded-lg flex items-center justify-center text-white shrink-0 bg-blue-500">
               <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -210,8 +248,8 @@ export default function DashboardPage() {
               </svg>
             </div>
             <div>
-              <p className="text-sm font-medium text-gray-900 group-hover:text-blue-700 transition-colors">シナリオ</p>
-              <p className="text-xs text-gray-400">DM自動配信シナリオの管理</p>
+              <p className="text-sm font-medium text-kumo-default group-hover:text-blue-700 transition-colors">シナリオ</p>
+              <p className="text-xs text-kumo-subtle">DM自動配信シナリオの管理</p>
             </div>
           </Link>
         </div>

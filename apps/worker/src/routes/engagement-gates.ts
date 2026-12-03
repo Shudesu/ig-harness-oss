@@ -1,3 +1,4 @@
+import { verifyTrackingToken } from '../lib/tracking-token.js';
 import { Hono } from 'hono';
 import type { Env } from '../index.js';
 import {
@@ -17,7 +18,7 @@ import { resolveAccount } from '../lib/accounts.js';
 const engagementGates = new Hono<Env>();
 
 /**
- * GET /click/:gateId?u=<base64url-encoded destination>[&ig=<igsid>]
+ * GET /click/:gateId?u=<base64url-encoded destination>[&t=<signed-token>]
  *
  * Records a click and 302s to the decoded destination.
  *
@@ -30,9 +31,8 @@ const engagementGates = new Hono<Env>();
 engagementGates.get('/click/:gateId', async (c) => {
   const gateId = c.req.param('gateId');
   const uEncoded = c.req.query('u') ?? '';
-  const igsid = c.req.query('ig') ?? null;
+  const token = c.req.query('t');
   const ua = c.req.header('User-Agent') ?? null;
-  const referer = c.req.header('Referer') ?? null;
 
   let destination = '';
   try {
@@ -79,6 +79,16 @@ engagementGates.get('/click/:gateId', async (c) => {
     return c.text('Invalid destination', 400);
   }
 
+  const signed = token ? await verifyTrackingToken(c.env, token, 'gate', gateId, destination) : null;
+  const igsid = signed?.igsid ?? null;
+  // Never forward caller-supplied raw identities, even through legacy wrappers.
+  const safe = new URL(destination);
+  if (safe.username || safe.password) return c.text('Invalid destination', 400);
+  for (const key of ['ig', 'lu', 'f', 'iga']) safe.searchParams.delete(key);
+  if (!signed) safe.searchParams.delete('igt');
+  destination = safe.href;
+  c.header('Cache-Control', 'no-store');
+  c.header('Referrer-Policy', 'no-referrer');
   const id = crypto.randomUUID();
   c.executionCtx.waitUntil(
     (async () => {
@@ -88,7 +98,7 @@ engagementGates.get('/click/:gateId', async (c) => {
             `INSERT INTO gate_clicks (id, gate_id, igsid, destination_url, user_agent, referer)
              VALUES (?, ?, ?, ?, ?, ?)`,
           )
-          .bind(id, gateId, igsid, destination, ua, referer)
+          .bind(id, gateId, igsid, safe.origin + safe.pathname, ua, null)
           .run();
       } catch (err) {
         console.error('[gate-click] insert failed:', err);
@@ -168,6 +178,8 @@ engagementGates.post('/api/engagement-gates', async (c) => {
     reward_dm_rich_message_id?: string | null;
     follow_reminder_dm_rich_message_id?: string | null;
     comment_reply_text?: string | null;
+    /** 'thread' (default) = nested reply via /{comment-id}/replies; 'mention' = top-level @username comment. */
+    comment_reply_mode?: 'thread' | 'mention';
     followup_dm_sequence?: string | null;
     /** When 1, every matching trigger creates a new delivery and the
      *  service skips the idempotent early-return so the same follower
@@ -186,6 +198,9 @@ engagementGates.post('/api/engagement-gates', async (c) => {
 
   if (!body.name || !body.trigger_type) {
     return c.json({ success: false, error: 'missing required fields: name, trigger_type' }, 400);
+  }
+  if (body.comment_reply_mode !== undefined && body.comment_reply_mode !== 'thread' && body.comment_reply_mode !== 'mention') {
+    return c.json({ success: false, error: "comment_reply_mode must be 'thread' or 'mention'" }, 400);
   }
 
   // Legacy text fields are only required when the corresponding rich-message
@@ -256,6 +271,7 @@ engagementGates.post('/api/engagement-gates', async (c) => {
     reward_dm_rich_message_id: body.reward_dm_rich_message_id ?? null,
     follow_reminder_dm_rich_message_id: body.follow_reminder_dm_rich_message_id ?? null,
     comment_reply_text: body.comment_reply_text ?? null,
+    comment_reply_mode: body.comment_reply_mode ?? 'thread',
     followup_dm_sequence: body.followup_dm_sequence ?? null,
     line_connection_id: body.line_connection_id ?? null,
     line_pool_slug: body.line_pool_slug ?? null,
@@ -285,6 +301,9 @@ engagementGates.patch('/api/engagement-gates/:id', async (c) => {
 
   const existing = await getEngagementGate(c.env.DB, id);
   if (!existing) return c.json({ success: false, error: 'not found' }, 404);
+  if ('comment_reply_mode' in patch && patch.comment_reply_mode !== 'thread' && patch.comment_reply_mode !== 'mention') {
+    return c.json({ success: false, error: "comment_reply_mode must be 'thread' or 'mention'" }, 400);
+  }
 
   // Invalidate the cached tracked-link id when any of the three fields
   // that bake into the tracked link change: connection, pool, or reward_url.

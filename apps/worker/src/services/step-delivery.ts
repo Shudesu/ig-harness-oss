@@ -1,3 +1,4 @@
+import { messagingEligibility } from './messaging-window.js';
 import {
   getFriendScenariosDueForDelivery,
   getScenarioSteps,
@@ -6,9 +7,11 @@ import {
   getFriendById,
   jstNow,
 } from '@ig-harness/db';
-import type { InstagramClient } from '@ig-harness/ig-sdk';
-import { jitterDeliveryTime, addJitter, sleep } from './stealth.js';
+import { InstagramApiError, type InstagramClient } from '@ig-harness/ig-sdk';
+import { jitterDeliveryTime, addJitter, sleep } from './delivery-timing.js';
 import { recordDmFailure } from '../lib/health.js';
+import { isOutboundPaused } from './human-touch.js';
+import { getDeliveryWindowJst, isWithinWindow, enforceWindow, type DeliveryWindow } from '@ig-harness/db';
 
 /**
  * Replace template variables in message content.
@@ -33,24 +36,8 @@ export function expandVariables(
   return result;
 }
 
-/** Default delivery window: 9:00-23:00 JST. If outside, push to next 9:00 AM. */
-const DEFAULT_START_HOUR = 9;
-const DEFAULT_END_HOUR = 23;
-
-function enforceDeliveryWindow(date: Date, preferredHour?: number): Date {
-  const hours = date.getUTCHours();
-  const startHour = preferredHour ?? DEFAULT_START_HOUR;
-  const endHour = DEFAULT_END_HOUR;
-
-  if (hours >= startHour && hours < endHour) return date;
-
-  const result = new Date(date);
-  if (hours >= endHour) {
-    result.setUTCDate(result.getUTCDate() + 1);
-  }
-  result.setUTCHours(startHour, 0, 0, 0);
-  return result;
-}
+// B-06: the delivery window now comes from one configurable setting
+// (integration_settings, default 0-24 = always deliver). See lib/delivery-window.ts.
 
 export async function processStepDeliveries(
   db: D1Database,
@@ -58,11 +45,9 @@ export async function processStepDeliveries(
   workerUrl?: string,
   accountId?: string,
 ): Promise<void> {
-  // Skip delivery outside 9:00-23:00 JST window
-  const jstHour = new Date(Date.now() + 9 * 60 * 60_000).getUTCHours();
-  if (jstHour < DEFAULT_START_HOUR || jstHour >= DEFAULT_END_HOUR) return;
-
   const now = jstNow();
+  // Operator stop switch: due steps stay scheduled, resume after unpausing.
+  if (await isOutboundPaused(db)) return;
   const dueFriendScenarios = await getFriendScenariosDueForDelivery(db, now, accountId);
 
   for (let i = 0; i < dueFriendScenarios.length; i++) {
@@ -80,7 +65,7 @@ export async function processStepDeliveries(
   }
 }
 
-async function processSingleDelivery(
+export async function processSingleDelivery(
   db: D1Database,
   igClient: InstagramClient,
   fs: {
@@ -92,12 +77,22 @@ async function processSingleDelivery(
     next_step_at: string | null;
   },
   _workerUrl?: string,
+  immediate = false,
 ): Promise<void> {
   const friend = await getFriendById(db, fs.follower_id);
   if (!friend) {
     await completeFriendScenario(db, fs.id);
     return;
   }
+  const eligibility = await messagingEligibility(db, friend.id, friend.account_id ?? undefined);
+  if (eligibility !== 'eligible') {
+    await db.prepare("UPDATE follower_scenarios SET status='completed', next_step_at=NULL, end_reason=?, updated_at=? WHERE id=? AND status='active'").bind(eligibility === 'standby' ? 'standby' : 'window_expired',new Date().toISOString(),fs.id).run();
+    return;
+  }
+  // B-06: configurable window (default 0-24 = no restriction). Immediate
+  // deliveries keep the historical behavior of bypassing the window.
+  const window = await getDeliveryWindowJst(db);
+  if (!immediate && !isWithinWindow(window, new Date(Date.now() + 9 * 60 * 60_000).getUTCHours())) return;
   const metadata = JSON.parse((friend as { metadata?: string }).metadata || '{}') as Record<string, unknown>;
   const preferredHour = typeof metadata.preferred_hour === 'number' ? metadata.preferred_hour : undefined;
 
@@ -123,7 +118,7 @@ async function processSingleDelivery(
         if (jumpStep) {
           const nextDate = new Date(Date.now() + 9 * 60 * 60_000);
           nextDate.setMinutes(nextDate.getMinutes() + jumpStep.delay_minutes);
-          const windowedDate = enforceDeliveryWindow(nextDate, preferredHour);
+          const windowedDate = enforceWindow(window, nextDate, preferredHour);
           const jitteredDate = jitterDeliveryTime(windowedDate);
           await advanceFriendScenario(db, fs.id, currentStep.step_order, jitteredDate.toISOString().slice(0, -1) + '+09:00');
           return;
@@ -134,7 +129,7 @@ async function processSingleDelivery(
         const nextStep = steps[nextIndex];
         const nextDate = new Date(Date.now() + 9 * 60 * 60_000);
         nextDate.setMinutes(nextDate.getMinutes() + nextStep.delay_minutes);
-        const windowedDate = enforceDeliveryWindow(nextDate, preferredHour);
+        const windowedDate = enforceWindow(window, nextDate, preferredHour);
         const jitteredDate = jitterDeliveryTime(windowedDate);
         await advanceFriendScenario(db, fs.id, currentStep.step_order, jitteredDate.toISOString().slice(0, -1) + '+09:00');
       } else {
@@ -149,7 +144,14 @@ async function processSingleDelivery(
   // Send via Instagram Messaging API
   const igsid = friend.igsid;
   const parsed = JSON.parse(expandedContent);
-  await sendIgMessage(igClient, igsid, currentStep.message_type, parsed);
+  const claim = await db.prepare("UPDATE follower_scenarios SET next_step_at=NULL,end_reason='delivery_in_progress' WHERE id=? AND status='active' AND current_step=? AND next_step_at IS ? RETURNING id").bind(fs.id,fs.current_step,fs.next_step_at).first();
+  if (!claim) return;
+  try { await sendIgMessage(igClient, igsid, currentStep.message_type, parsed); }
+  catch (error) {
+    const retry = error instanceof InstagramApiError && error.status<500 && error.rateLimited;
+    await db.prepare('UPDATE follower_scenarios SET next_step_at=?,end_reason=? WHERE id=?').bind(retry?new Date(Date.now()+Math.max(60_000,error.retryAfterMs ?? 60_000)).toISOString():null,retry?'rate_limited':'outcome_unknown',fs.id).run();
+    throw error;
+  }
 
   // Log outgoing message
   await db
@@ -167,7 +169,7 @@ async function processSingleDelivery(
   if (nextStep) {
     const nextDeliveryDate = new Date(Date.now() + 9 * 60 * 60_000);
     nextDeliveryDate.setMinutes(nextDeliveryDate.getMinutes() + nextStep.delay_minutes);
-    const windowedDate = enforceDeliveryWindow(nextDeliveryDate, preferredHour);
+    const windowedDate = enforceWindow(window, nextDeliveryDate, preferredHour);
     const jitteredDate = jitterDeliveryTime(windowedDate);
     await advanceFriendScenario(db, fs.id, currentStep.step_order, jitteredDate.toISOString().slice(0, -1) + '+09:00');
   } else {

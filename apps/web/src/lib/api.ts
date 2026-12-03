@@ -5,22 +5,45 @@ import type {
   StaffMember,
 } from '@ig-harness/shared'
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL
-if (!API_URL) {
+// Cloud tenants share one static build and call their own origin. Standalone
+// Pages builds must still specify the API destination explicitly.
+export const API_URL = process.env.NEXT_PUBLIC_API_URL || (process.env.NEXT_PUBLIC_SAME_ORIGIN_API === '1' ? '' : undefined)
+if (API_URL === undefined) {
   throw new Error(
     'NEXT_PUBLIC_API_URL is not set. Build cannot proceed without a valid API URL. ' +
-    'Set it in .env.production (local) or GitHub Secrets (CI).'
+    'Set it in .env.production (local) or GitHub Secrets (CI), or use NEXT_PUBLIC_SAME_ORIGIN_API=1 for a same-origin Cloud build.'
   )
 }
 
-/**
- * Read the API key from localStorage (set during login).
- */
-function getApiKey(): string {
-  if (typeof window !== 'undefined') {
-    return localStorage.getItem('lh_api_key') || ''
-  }
-  return ''
+export type AdminSession = { staff: { id: string; name: string; role: string }; csrfToken: string | null }
+export function clearLegacyCredentials(): void {
+  if (typeof window === 'undefined') return
+  for (const key of ['lh_api_key', 'igh_api_key']) { localStorage.removeItem(key); sessionStorage.removeItem(key) }
+}
+function rememberSession(data: AdminSession): void {
+  clearLegacyCredentials()
+  if (!data.csrfToken) throw new Error('セッションCookieを確認できません。再ログインしてください。')
+  sessionStorage.setItem('ih_csrf', data.csrfToken)
+  sessionStorage.setItem('igh_staff_name', data.staff.name)
+  sessionStorage.setItem('igh_staff_role', data.staff.role)
+}
+export async function loginAdmin(apiKey: string): Promise<void> {
+  clearLegacyCredentials()
+  const response = await fetchApi<{ data: AdminSession }>('/api/auth/login', { method: 'POST', body: JSON.stringify({ apiKey }) })
+  rememberSession(response.data)
+  // Confirm cookies survived the cross-site response before entering the UI.
+  try { await restoreAdminSession() } catch { throw new Error('ログインCookieを確認できません。ブラウザのCookie設定、または管理画面とAPIのドメイン構成を確認してください。') }
+}
+export async function restoreAdminSession(): Promise<AdminSession> {
+  clearLegacyCredentials()
+  const response = await fetchApi<{ data: AdminSession }>('/api/auth/session')
+  rememberSession(response.data)
+  return response.data
+}
+export async function logoutAdmin(): Promise<void> {
+  await fetchApi('/api/auth/logout', { method: 'POST' })
+  for (const key of ['ih_csrf','igh_staff_name','igh_staff_role']) sessionStorage.removeItem(key)
+  clearLegacyCredentials()
 }
 
 export class ApiError extends Error {
@@ -35,7 +58,7 @@ let currentAccountId: string | null = null
 export function setApiAccountId(id: string | null) { currentAccountId = id }
 
 // Shared resources are account-agnostic; everything else gets ?account_id=.
-const ACCOUNT_AGNOSTIC = ['/api/accounts', '/api/staff', '/api/images', '/api/line-connections', '/api/integrations', '/api/health']
+const ACCOUNT_AGNOSTIC = ['/api/auth', '/api/accounts', '/api/cloud-connect', '/api/staff', '/api/images', '/api/line-connections', '/api/integrations', '/api/health']
 
 function withAccount(path: string): string {
   if (!currentAccountId) return path
@@ -44,14 +67,14 @@ function withAccount(path: string): string {
 }
 
 export async function fetchApi<T>(path: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_URL}${withAccount(path)}`, {
-    ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${getApiKey()}`,
-      ...options?.headers,
-    },
-  })
+  const headers = new Headers(options?.headers)
+  if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
+  const method = (options?.method ?? 'GET').toUpperCase()
+  if (!['GET','HEAD','OPTIONS'].includes(method) && typeof window !== 'undefined') {
+    const csrf = sessionStorage.getItem('ih_csrf')
+    if (csrf) headers.set('X-CSRF-Token', csrf)
+  }
+  const res = await fetch(`${API_URL}${withAccount(path)}`, { ...options, credentials: 'include', headers })
   if (!res.ok) {
     // Surface the server's `error` field when possible — otherwise operators
     // only see "API error: 400" with no hint why validation failed.
@@ -136,6 +159,8 @@ export interface EngagementGate {
   reward_dm_rich_message_id?: string | null
   follow_reminder_dm_rich_message_id?: string | null
   comment_reply_text?: string | null
+  /** 'thread' = reply under the comment (default), 'mention' = new @username comment. */
+  comment_reply_mode?: CommentReplyMode | null
   followup_dm_sequence?: string | null
   /** LINE Harness cross-link binding. When set, reward DM URLs are auto
    *  rewritten through a LINE Harness tracked link so IG↔LINE userId is
@@ -301,9 +326,61 @@ export interface IgAccountSummary {
   hasVerifyToken: boolean
   isActive: boolean
   isDefault: boolean
+  /** instagram_login = Instagramログイン（IGAA…）/ facebook_login = 統合ログイン（EAA…） */
+  connectionType?: 'instagram_login' | 'facebook_login'
+  pageId?: string | null
   createdAt: string
   updatedAt: string
+  /** Last saved connection check (null = never checked). */
+  connection?: ConnectionReport | null
+  /** B-04: real token inspection from GET /debug_token (null = never run). */
+  tokenDebug?: {
+    checkedAt: string
+    status: 'ok' | 'unknown'
+    isValid?: boolean | null
+    appId?: string | null
+    /** Epoch seconds; 0 = 無期限. */
+    expiresAt?: number | null
+    dataAccessExpiresAt?: number | null
+    scopes?: string[]
+    missingScopes?: string[]
+    error?: string
+  } | null
 }
+
+export type CheckState = 'ok' | 'missing' | 'error' | 'skipped'
+
+export interface ConnectionReport {
+  checkedAt: string
+  ok: boolean
+  /** Added by POST connection-check: Meta-app-side field subscription (null = could not be read). */
+  appWebhook?: AppWebhookReport | null
+  profile: { state: CheckState; username?: string | null; message?: string | null }
+  webhook: {
+    state: CheckState
+    fields: string[]
+    missingFields: string[]
+    subscribedNow: boolean
+    message?: string | null
+  }
+  permissions: {
+    comments: { state: CheckState; message?: string | null }
+    messages: { state: CheckState; message?: string | null }
+  }
+}
+
+/** Meta-app-side webhook field subscription (GET /{app-id}/subscriptions), distinct from the account's subscribed_apps. */
+export interface AppWebhookReport {
+  checkedAt: string
+  status: 'ok' | 'fail' | 'unknown'
+  appId: string | null
+  callbackUrl: string | null
+  missingFields: string[]
+  callbackMatches: boolean | null
+  message?: string | null
+}
+
+export type IgAccountCreateResult = IgAccountSummary & { connection?: ConnectionReport | null }
 
 export const accountsApi = {
   list: async (): Promise<IgAccountSummary[]> => {
@@ -311,13 +388,14 @@ export const accountsApi = {
     return res.data ?? []
   },
   create: async (input: {
-    igUserId: string
+    igUserId?: string
     accessToken: string
     username?: string
     appSecret?: string
     verifyToken?: string
-  }): Promise<IgAccountSummary> => {
-    const res = await fetchApi<ApiResponse<IgAccountSummary>>('/api/accounts', {
+    subscribeWebhooks?: boolean
+  }): Promise<IgAccountCreateResult> => {
+    const res = await fetchApi<ApiResponse<IgAccountCreateResult>>('/api/accounts', {
       method: 'POST',
       body: JSON.stringify(input),
     })
@@ -340,6 +418,265 @@ export const accountsApi = {
     })
     if (!res.data) throw new Error(res.error || 'アカウントの更新に失敗しました')
     return res.data
+  },
+  connection: async (id: string): Promise<ConnectionReport | null> => {
+    const res = await fetchApi<ApiResponse<ConnectionReport | null>>(`/api/accounts/${encodeURIComponent(id)}/connection`)
+    return res.data ?? null
+  },
+  connectionCheck: async (id: string, subscribe = false): Promise<ConnectionReport> => {
+    const res = await fetchApi<ApiResponse<ConnectionReport>>(
+      `/api/accounts/${encodeURIComponent(id)}/connection-check`,
+      { method: 'POST', body: JSON.stringify({ subscribe }) },
+    )
+    if (!res.data) throw new Error(res.error || '接続チェックに失敗しました')
+    return res.data
+  },
+  appWebhook: async (id: string): Promise<AppWebhookReport | null> => {
+    const res = await fetchApi<ApiResponse<AppWebhookReport>>(`/api/accounts/${encodeURIComponent(id)}/app-webhook`)
+    return res.data ?? null
+  },
+  subscribeWebhooks: async (id: string): Promise<{ connectionType: string; node: string; fields: string[] }> => {
+    const res = await fetchApi<ApiResponse<{ connectionType: string; node: string; fields: string[] }>>(`/api/accounts/${id}/subscribe-webhooks`, { method: 'POST' })
+    if (!res.data) throw new Error(res.error || 'Webhook購読に失敗しました')
+    return res.data
+  },
+}
+
+// ── Health snapshot (GET /api/health) ──
+
+export interface AccountHealthApi {
+  account_id: string
+  username: string | null
+  token_expires_at: number | null
+  token_days_left: number | null
+  token_api_ok: boolean | null
+  token_api_checked_at: string | null
+  token_api_reason?: string | null
+  last_webhook_event_at: string | null
+  dm_failures_today: number
+  graph_usage?: Record<string, number> | null
+  graph_backoff_until?: string | null
+  connection?: ConnectionReport | null
+}
+
+export interface HealthSnapshotApi {
+  ok: boolean
+  checked_at: string
+  accounts: AccountHealthApi[]
+  dm_sent_24h: number
+  cron_last_run_at: string | null
+  db_ok: boolean
+}
+
+export const healthApi = {
+  get: async (): Promise<HealthSnapshotApi | null> => {
+    const res = await fetchApi<ApiResponse<HealthSnapshotApi>>('/api/health')
+    return res.data ?? null
+  },
+}
+
+// ── Delivery failure log (GET /api/delivery-failures) ──
+
+export type DeliveryFailureSource =
+  | 'public_reply'
+  | 'private_reply'
+  | 'dm'
+  | 'webhook'
+  | 'broadcast'
+  | 'scenario'
+  | 'account_setup'
+
+export const DELIVERY_FAILURE_SOURCE_LABELS: Record<DeliveryFailureSource, string> = {
+  public_reply: '公開返信',
+  private_reply: 'コメントDM',
+  dm: 'DM',
+  webhook: 'Webhook',
+  broadcast: '一斉配信',
+  scenario: 'シナリオ',
+  account_setup: 'アカウント設定',
+}
+
+export interface DeliveryFailure {
+  id: string
+  source: DeliveryFailureSource | string
+  stage: string | null
+  refId: string | null
+  followerId: string | null
+  username: string | null
+  errorCode: number | null
+  errorSubcode: number | null
+  httpStatus: number | null
+  message: string | null
+  hint: string | null
+  createdAt: string
+}
+
+export const deliveryFailuresApi = {
+  list: async (params: { source?: string; limit?: number } = {}): Promise<DeliveryFailure[]> => {
+    const qs = new URLSearchParams()
+    if (params.source) qs.set('source', params.source)
+    if (params.limit) qs.set('limit', String(Math.max(1, Math.min(200, params.limit))))
+    const q = qs.toString()
+    const res = await fetchApi<ApiResponse<DeliveryFailure[]>>(`/api/delivery-failures${q ? `?${q}` : ''}`)
+    return res.data ?? []
+  },
+}
+
+// ── Comment rules: public reply fields + delivery log ──
+
+export type CommentReplyMode = 'thread' | 'mention'
+
+export const COMMENT_REPLY_MODE_LABELS: Record<CommentReplyMode, string> = {
+  thread: 'スレッド返信（推奨）',
+  mention: '@付き新規コメント',
+}
+
+/** Wire shape of a comment rule including the public-reply fields. */
+export type CommentRuleApi = CommentRule & {
+  /** null = default text, '' = no public reply. */
+  replyText?: string | null
+  replyMode?: CommentReplyMode
+}
+
+export type CommentRuleInput = Omit<CommentRule, 'id' | 'createdAt' | 'updatedAt'> & {
+  replyText?: string | null
+  replyMode?: CommentReplyMode
+}
+
+export interface CommentRuleDelivery {
+  id: string | number
+  status: string
+  reason: string | null
+  deliveryMode: string | null
+  errorCode: number | null
+  errorSubcode: number | null
+  errorMessage?: string | null
+  username: string | null
+  publicReplyStatus?: 'sent' | 'failed' | null
+  publicReplyErrorCode?: number | null
+  publicReplyErrorMessage?: string | null
+  replyMode?: CommentReplyMode | null
+  createdAt?: string | null
+}
+
+// ── Broadcasts ──
+
+export type BroadcastStatus = 'draft' | 'scheduled' | 'sending' | 'sent'
+
+export interface BroadcastApi {
+  id: string
+  name: string
+  messageType: 'text' | 'image' | 'template' | 'quick_reply'
+  /** JSON string, e.g. {"text":"..."} */
+  body: string
+  /** JSON string {"tagId": "..."} or null */
+  tagFilter: string | null
+  status: BroadcastStatus
+  scheduledAt: string | null
+  sentAt: string | null
+  totalSent: number
+  createdAt: string
+  updatedAt: string
+  deliverySummary?: Array<{
+    status: string
+    reason: string | null
+    errorCode: number | null
+    errorSubcode: number | null
+    count: number
+  }>
+}
+
+export const broadcastsApi = {
+  list: async (): Promise<BroadcastApi[]> => {
+    const res = await fetchApi<ApiResponse<BroadcastApi[]>>('/api/broadcasts')
+    return res.data ?? []
+  },
+  get: async (id: string): Promise<BroadcastApi> => {
+    const res = await fetchApi<ApiResponse<BroadcastApi>>(`/api/broadcasts/${encodeURIComponent(id)}`)
+    if (!res.data) throw new Error(res.error || '配信の取得に失敗しました')
+    return res.data
+  },
+  createText: async (input: { name: string; text: string; tagId?: string | null }): Promise<BroadcastApi> => {
+    const res = await fetchApi<ApiResponse<BroadcastApi>>('/api/broadcasts', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: input.name,
+        messageType: 'text',
+        body: JSON.stringify({ text: input.text }),
+        tagFilter: input.tagId ? JSON.stringify({ tagId: input.tagId }) : null,
+      }),
+    })
+    if (!res.data) throw new Error(res.error || '下書きの作成に失敗しました')
+    return res.data
+  },
+  send: async (id: string): Promise<BroadcastApi | null> => {
+    const res = await fetchApi<ApiResponse<BroadcastApi | null>>(
+      `/api/broadcasts/${encodeURIComponent(id)}/send`,
+      { method: 'POST' },
+    )
+    return res.data ?? null
+  },
+  remove: async (id: string): Promise<void> => {
+    await fetchApi<ApiResponse<null>>(`/api/broadcasts/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  },
+}
+
+// ── Forms ──
+
+export interface FormField {
+  name: string
+  label: string
+  type: 'text' | 'email' | 'tel' | 'textarea' | 'select'
+  required?: boolean
+  options?: string[]
+}
+
+export interface FormApi {
+  id: string
+  name: string
+  description: string | null
+  fields: FormField[]
+  onSubmitTagId: string | null
+  onSubmitScenarioId: string | null
+  onSubmitMessageType: string | null
+  onSubmitMessageContent: string | null
+  saveToMetadata: boolean
+  isActive: boolean
+  submitCount: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface FormSubmissionApi {
+  id: string
+  formId: string
+  friendId: string | null
+  friendName: string | null
+  data: Record<string, unknown>
+  createdAt: string
+}
+
+export const formsApi = {
+  list: async (): Promise<FormApi[]> => {
+    const res = await fetchApi<ApiResponse<FormApi[]>>('/api/forms')
+    return res.data ?? []
+  },
+  create: async (input: { name: string; description?: string | null; fields: FormField[]; onSubmitTagId?: string | null }): Promise<FormApi> => {
+    const res = await fetchApi<ApiResponse<FormApi>>('/api/forms', { method: 'POST', body: JSON.stringify(input) })
+    if (!res.data) throw new Error(res.error || 'フォームの作成に失敗しました')
+    return res.data
+  },
+  update: async (id: string, patch: Partial<{ name: string; isActive: boolean }>): Promise<FormApi> => {
+    const res = await fetchApi<ApiResponse<FormApi>>(`/api/forms/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(patch) })
+    if (!res.data) throw new Error(res.error || 'フォームの更新に失敗しました')
+    return res.data
+  },
+  remove: async (id: string): Promise<void> => {
+    await fetchApi<ApiResponse<null>>(`/api/forms/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  },
+  submissions: async (id: string): Promise<FormSubmissionApi[]> => {
+    const res = await fetchApi<ApiResponse<FormSubmissionApi[]>>(`/api/forms/${encodeURIComponent(id)}/submissions`)
+    return res.data ?? []
   },
 }
 
@@ -494,6 +831,10 @@ export type MediaPostStatus = 'scheduled' | 'processing' | 'published' | 'failed
 export interface MediaPostMediaItem {
   url: string
   type: 'image' | 'video'
+  /** Reel only: public JPEG URL; must remain accessible until publishing completes. */
+  coverUrl?: string
+  /** Reel only: frame position in milliseconds. Choose this OR coverUrl. */
+  thumbOffset?: number
 }
 
 export interface MediaPostApi {
@@ -528,7 +869,9 @@ export const mediaPostsApi = {
       method: 'POST',
       body: JSON.stringify({
         post_type: input.postType,
-        media: input.media,
+        media: input.media.map(({ url, type, coverUrl, thumbOffset }) => ({
+          url, type, cover_url: coverUrl, thumb_offset: thumbOffset,
+        })),
         caption: input.caption,
         scheduled_at: input.scheduledAt,
       }),
@@ -554,8 +897,9 @@ export const mediaPostsApi = {
     return res.data
   },
   /** Binary upload (images AND videos) to /api/images — returns the public URL. */
-  uploadMedia: async (file: File): Promise<{ url: string; key: string }> => {
-    const res = await fetchApi<ApiResponse<{ url: string; key: string }>>('/api/images', {
+  uploadMedia: async (file: File, purpose?: 'reel-cover'): Promise<{ url: string; key: string }> => {
+    const path = purpose ? `/api/images?purpose=${purpose}` : '/api/images'
+    const res = await fetchApi<ApiResponse<{ url: string; key: string }>>(path, {
       method: 'POST',
       headers: { 'Content-Type': file.type },
       body: file,
@@ -620,20 +964,27 @@ export interface ScenarioApi {
 export const api = {
   followers: {
     // The worker still serves these at /api/friends
-    list: (params?: FollowerListParams) => {
+    list: (params?: FollowerListParams, signal?: AbortSignal) => {
       const query: Record<string, string> = {}
       if (params?.offset) query.offset = params.offset
       if (params?.limit) query.limit = params.limit
       if (params?.tagId) query.tagId = params.tagId
       if (params?.search) query.search = params.search
       return fetchApi<ApiResponse<FollowerListResponse>>(
-        '/api/friends?' + new URLSearchParams(query)
+        '/api/friends?' + new URLSearchParams(query),
+        { signal },
       )
     },
     get: (id: string) =>
       fetchApi<ApiResponse<FollowerApi>>(`/api/friends/${id}`),
     count: () =>
-      fetchApi<ApiResponse<{ count: number }>>('/api/friends/count'),
+      fetchApi<
+        ApiResponse<{
+          count: number
+          instagramFollowerCount?: number | null
+          instagramFollowerCountUpdatedAt?: string | null
+        }>
+      >('/api/friends/count'),
     addTag: (followerId: string, tagId: string) =>
       fetchApi<ApiResponse<null>>(`/api/friends/${followerId}/tags`, {
         method: 'POST',
@@ -657,16 +1008,18 @@ export const api = {
   },
   commentRules: {
     list: () =>
-      fetchApi<ApiResponse<CommentRule[]>>('/api/comment-rules'),
+      fetchApi<ApiResponse<CommentRuleApi[]>>('/api/comment-rules'),
+    deliveries: () =>
+      fetchApi<ApiResponse<CommentRuleDelivery[]>>('/api/comment-rule-deliveries'),
     get: (id: string) =>
       fetchApi<ApiResponse<CommentRule>>(`/api/comment-rules/${id}`),
-    create: (data: Omit<CommentRule, 'id' | 'createdAt' | 'updatedAt'>) =>
-      fetchApi<ApiResponse<CommentRule>>('/api/comment-rules', {
+    create: (data: CommentRuleInput) =>
+      fetchApi<ApiResponse<CommentRuleApi>>('/api/comment-rules', {
         method: 'POST',
         body: JSON.stringify(data),
       }),
-    update: (id: string, data: Partial<Omit<CommentRule, 'id' | 'createdAt' | 'updatedAt'>>) =>
-      fetchApi<ApiResponse<CommentRule>>(`/api/comment-rules/${id}`, {
+    update: (id: string, data: Partial<CommentRuleInput>) =>
+      fetchApi<ApiResponse<CommentRuleApi>>(`/api/comment-rules/${id}`, {
         method: 'PUT',
         body: JSON.stringify(data),
       }),
@@ -701,5 +1054,39 @@ export const api = {
       fetchApi<ApiResponse<{ id: string; name: string; role: string }>>('/api/staff/me'),
     list: () =>
       fetchApi<ApiResponse<StaffMember[]>>('/api/staff'),
+  },
+}
+
+// ── Cloud login connect (「Instagramでログイン」) ──
+
+export interface CloudConnectStatus {
+  available: boolean
+  state: 'none' | 'connected' | 'reconnect_required'
+  connectUrl: string | null
+  account: { id: string; igUserId: string; username: string | null; expiresAt: number | null; syncedAt: number } | null
+  reason: string | null
+  autoSync: boolean
+  blocked: 'appsecret_proof' | null
+}
+
+export interface CloudConnectSyncResult {
+  result: 'connected' | 'not_connected' | 'unauthorized' | 'rejected' | 'error' | 'not_configured'
+  message?: string
+  created?: boolean
+}
+
+export const cloudConnectApi = {
+  status: async (returnUrl: string): Promise<CloudConnectStatus> => {
+    const res = await fetchApi<ApiResponse<CloudConnectStatus>>(`/api/cloud-connect/status?return=${encodeURIComponent(returnUrl)}`)
+    return res.data as CloudConnectStatus
+  },
+  /** Never throws for expected outcomes (未接続・拒否など): they come back as `result`. */
+  sync: async (explicit = false): Promise<CloudConnectSyncResult> => {
+    try {
+      const res = await fetchApi<ApiResponse<CloudConnectSyncResult>>('/api/cloud-connect/sync', { method: 'POST', body: JSON.stringify({ explicit }) })
+      return res.data as CloudConnectSyncResult
+    } catch (err) {
+      return { result: 'error', message: err instanceof Error ? err.message.replace(/^API error:? ?\d*:? ?/, '') : '同期に失敗しました' }
+    }
   },
 }
