@@ -875,7 +875,7 @@ export interface ConnectionCheckResult { state: ConnectionCheckState; message?: 
 export interface AccountConnectionReport {
   checkedAt: string
   ok: boolean
-  /** true when a check timed out / Meta was unreachable: ok:false is then 'unverified', not a confirmed failure */
+  /** true when a check timed out / Meta was unreachable and none is a confirmed failure: ok:false is then 'unverified' */
   inconclusive?: boolean
   profile: ConnectionCheckResult & { username?: string | null }
   webhook: ConnectionCheckResult & { fields: string[]; missingFields: string[]; subscribedNow: boolean }

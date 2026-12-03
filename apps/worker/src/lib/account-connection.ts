@@ -10,7 +10,7 @@ export interface ConnectionReport {
   checkedAt: string;
   /** true only when every required check is 'ok' (comments may be 'skipped' when the account has no media). */
   ok: boolean;
-  /** true when at least one check could not be completed (timeout / unreachable), so `ok:false` does not mean a confirmed failure. */
+  /** true when some check could not be completed (timeout / unreachable) and none is a confirmed failure, so `ok:false` means unverified. */
   inconclusive?: boolean;
   profile: CheckResult & { username?: string | null };
   webhook: CheckResult & { fields: string[]; missingFields: string[]; subscribedNow: boolean };
@@ -73,7 +73,9 @@ export async function checkAccountConnection(client: ConnectionClient, opts: { s
     report.webhook = { ...report.webhook, fields, missingFields: missing, state: missing.length ? 'missing' : 'ok',
       message: missing.length ? `未購読: ${missing.join(', ')}${subscribeError ? `（購読の実行に失敗: ${failed(subscribeError).message}）` : ''}` : null };
   } catch (error) {
-    report.webhook = { ...report.webhook, ...failed(subscribeError ?? error) };
+    const failure = failed(subscribeError ?? error);
+    // Nothing was read: do not list the initial required fields as confirmed gaps.
+    report.webhook = { ...report.webhook, ...failure, ...(failure.state === 'unknown' ? { missingFields: [] } : {}) };
   }
 
   try { await client.probeConversations(); report.permissions.messages = { state: 'ok' }; }
@@ -86,8 +88,9 @@ export async function checkAccountConnection(client: ConnectionClient, opts: { s
   } catch (error) { report.permissions.comments = failed(error); }
 
   const states = [report.profile.state, report.webhook.state, report.permissions.messages.state, report.permissions.comments.state];
-  report.inconclusive = states.includes('unknown');
-  report.ok = report.profile.state === 'ok' && report.webhook.state === 'ok' && report.permissions.messages.state === 'ok' && report.permissions.comments.state !== 'missing' && report.permissions.comments.state !== 'error';
+  // A confirmed failure wins over a timeout, so it is not shown as merely 確認できず.
+  report.inconclusive = states.includes('unknown') && !states.includes('missing') && !states.includes('error');
+  report.ok = report.profile.state === 'ok' && report.webhook.state === 'ok' && report.permissions.messages.state === 'ok' && (report.permissions.comments.state === 'ok' || report.permissions.comments.state === 'skipped');
   return report;
 }
 

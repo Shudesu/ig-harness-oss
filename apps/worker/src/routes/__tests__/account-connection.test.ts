@@ -190,4 +190,32 @@ describe('connection-type aware required webhook fields', () => {
     expect(report.permissions.messages.state).toBe('missing');
     expect(report.inconclusive).toBe(false);
   });
+
+  const okClient = () => ({ getMe: vi.fn(async () => ({ username: 'u' })), subscribeApp: vi.fn(), getSubscribedFields: vi.fn(async (): Promise<string[]> => [...WEBHOOK_FIELDS]), probeConversations: vi.fn(async () => {}), getMyMedia: vi.fn(async () => [{ id: 'm1' }]), probeMediaComments: vi.fn(async () => {}), requiredWebhookFields: () => WEBHOOK_FIELDS });
+
+  it('a comments-only timeout is not reported as healthy', async () => {
+    const client: any = okClient();
+    client.probeMediaComments.mockRejectedValue(new InstagramTransportError(true));
+    const report = await checkAccountConnection(client, { subscribe: false });
+    expect(report.permissions.comments.state).toBe('unknown');
+    expect(report.ok).toBe(false);
+    expect(report.inconclusive).toBe(true);
+  });
+
+  it('a webhook read timeout lists no fields as missing', async () => {
+    const client: any = okClient();
+    client.getSubscribedFields.mockRejectedValue(new InstagramTransportError(true));
+    const report = await checkAccountConnection(client, { subscribe: false });
+    expect(report.webhook).toMatchObject({ state: 'unknown', missingFields: [] });
+  });
+
+  it('a confirmed failure is not hidden by another check timing out', async () => {
+    const client: any = okClient();
+    client.getSubscribedFields.mockResolvedValue([]);
+    client.probeConversations.mockRejectedValue(new InstagramTransportError(true));
+    const report = await checkAccountConnection(client, { subscribe: false });
+    expect(report.webhook.state).toBe('missing');
+    expect(report.ok).toBe(false);
+    expect(report.inconclusive).toBe(false);
+  });
 });

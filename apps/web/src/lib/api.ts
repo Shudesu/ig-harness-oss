@@ -353,7 +353,7 @@ export type CheckState = 'ok' | 'missing' | 'error' | 'skipped' | 'unknown'
 export interface ConnectionReport {
   checkedAt: string
   ok: boolean
-  /** true when some check timed out / could not reach Meta (確認できず) */
+  /** true when some check timed out / could not reach Meta (確認できず) and none is a confirmed failure */
   inconclusive?: boolean
   /** Added by POST connection-check: Meta-app-side field subscription (null = could not be read). */
   appWebhook?: AppWebhookReport | null
