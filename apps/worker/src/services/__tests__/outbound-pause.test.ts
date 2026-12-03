@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { testDatabase } from '../../test-utils/d1.js';
-import { setOutboundPaused } from '../human-touch.js';
+import { readResumeCount, setOutboundPaused } from '../human-touch.js';
 
 const databases: Array<{ close(): void }> = [];
 afterEach(() => {
@@ -246,7 +246,10 @@ describe('outbound stop switch (U22) — batch processors', () => {
         const { sqlite, db } = await testDatabase();
         databases.push(sqlite);
         const { queueWebhookEvents } = await import('../webhook-queue.js');
+        let toggled = false;
         const toggling = { prepare: db.prepare.bind(db), batch: async (statements: D1PreparedStatement[]) => {
+            if (toggled) return db.batch(statements);
+            toggled = true;
             await setOutboundPaused(db, true);
             await setOutboundPaused(db, false);
             return db.batch(statements);
@@ -257,17 +260,14 @@ describe('outbound stop switch (U22) — batch processors', () => {
     });
 
     it('does not mark events queued after sending has resumed', async () => {
-        vi.useFakeTimers();
         const { sqlite, db } = await testDatabase();
         databases.push(sqlite);
         await setOutboundPaused(db, true);
         await setOutboundPaused(db, false);
-        vi.advanceTimersByTime(1);
         const { queueWebhookEvents } = await import('../webhook-queue.js');
         await queueWebhookEvents(db, 'a', [{ kind: 'comments', value: { id: 'c1', text: 'guide' } }]);
         const row = sqlite.prepare('SELECT payload FROM webhook_events').get() as { payload: string };
         expect(JSON.parse(row.payload)).not.toHaveProperty('_receivedWhilePaused');
-        vi.useRealTimers();
     });
 
     it.each([
@@ -312,12 +312,30 @@ describe('outbound stop switch (U22) — batch processors', () => {
         const { sqlite, db } = await testDatabase();
         databases.push(sqlite);
         await setOutboundPaused(db, true);
-        const receivedAt = new Date().toISOString();
+        const resumeCount = await readResumeCount(db);
         await setOutboundPaused(db, false);
         const { queueWebhookEvents } = await import('../webhook-queue.js');
-        await queueWebhookEvents(db, 'a', [{ kind: 'comments', value: { id: 'c1', text: 'guide' } }], receivedAt);
+        await queueWebhookEvents(db, 'a', [{ kind: 'comments', value: { id: 'c1', text: 'guide' } }], resumeCount);
         const row = sqlite.prepare('SELECT payload FROM webhook_events').get() as { payload: string };
         expect(JSON.parse(row.payload)).toMatchObject({ _receivedWhilePaused: true });
+    });
+
+    it('applies a newer CONNECT: drained after the reply window expired, without a DM', async () => {
+        const { sqlite, db } = await testDatabase();
+        databases.push(sqlite);
+        sqlite.exec(`INSERT INTO ig_accounts(id,ig_user_id,access_token,is_default,created_at,updated_at) VALUES('a','111','test',1,'2026-01-01','2026-01-01')`);
+        const sentAt = Date.now() - 2 * 86_400_000;
+        sqlite.prepare("INSERT INTO followers(id,igsid,account_id,last_inbound_at,external_user_id,metadata) VALUES(1,'u1','a','2020-01-01','line-old',?)")
+            .run(JSON.stringify({ connect_sent_at: sentAt - 60_000 }));
+        sqlite.prepare("INSERT INTO tracked_links(name,ref_code,destination_url) VALUES('l','tok','https://x.example/?uid=line-new')").run();
+        const { queueWebhookEvents } = await import('../webhook-queue.js');
+        await queueWebhookEvents(db, 'a', [{ kind: 'messaging', value: { sender: { id: 'u1' }, timestamp: sentAt, message: { mid: 'mid-late', text: 'CONNECT:tok' } } }]);
+        const client = { sendText: vi.fn(), getUserProfile: vi.fn(async () => ({ username: 'u1' })) };
+        const { processQueuedWebhooks } = await import('../../routes/webhook.js');
+        const account = sqlite.prepare("SELECT * FROM ig_accounts WHERE id='a'").get();
+        await processQueuedWebhooks(db, client as any, account as any);
+        expect(sqlite.prepare('SELECT external_user_id FROM followers').get()).toMatchObject({ external_user_id: 'line-new' });
+        expect(client.sendText).not.toHaveBeenCalled();
     });
 
     it('keeps an auto-hidden comment received while paused in the conversation history', async () => {

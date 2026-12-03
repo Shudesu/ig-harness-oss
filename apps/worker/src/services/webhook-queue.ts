@@ -1,6 +1,6 @@
 import { sha256 } from '../lib/security.js';
 import { recordDeliveryFailure } from '../lib/delivery-failures.js';
-import { OUTBOUND_PAUSED_KEY, OUTBOUND_RESUMED_AT_KEY, RECEIVED_WHILE_PAUSED_KEY } from './human-touch.js';
+import { OUTBOUND_PAUSED_KEY, OUTBOUND_RESUME_COUNT_KEY, readResumeCount, RECEIVED_WHILE_PAUSED_KEY } from './human-touch.js';
 
 export type QueuedEvent = { account_id: string; event_key: string; kind: string; payload: string; subject_id: string | null };
 
@@ -15,19 +15,21 @@ export async function eventKey(kind: string, value: Record<string, any>): Promis
   return null;
 }
 
-export async function queueWebhookEvents(db: D1Database, accountId: string, events: Array<{ kind: string; value: Record<string, any> }>, receivedAt = new Date().toISOString()): Promise<void> {
+export async function queueWebhookEvents(db: D1Database, accountId: string, events: Array<{ kind: string; value: Record<string, any> }>, resumeCountAtReceipt?: string): Promise<void> {
   const statements: D1PreparedStatement[] = [];
+  const resumeCount = resumeCountAtReceipt ?? await readResumeCount(db);
   for (const event of events) {
     const key = await eventKey(event.kind, event.value);
     if (!key) continue;
     statements.push(db.prepare(`INSERT OR IGNORE INTO webhook_events
       (account_id, event_key, kind, payload, subject_id, status, received_at) VALUES (?, ?, ?,
-      CASE WHEN EXISTS (SELECT 1 FROM integration_settings WHERE (key=? AND value='1') OR (key=? AND value>=?)) THEN ? ELSE ? END,
+      CASE WHEN EXISTS (SELECT 1 FROM integration_settings WHERE key=? AND value='1')
+        OR COALESCE((SELECT value FROM integration_settings WHERE key=?),'0')<>? THEN ? ELSE ? END,
       ?, 'pending', ?)`)
       .bind(accountId, key, event.kind,
         // Decided atomically with the insert: paused now, or resumed since this
         // delivery was received (the resume sweep could not see it yet).
-        OUTBOUND_PAUSED_KEY, OUTBOUND_RESUMED_AT_KEY, receivedAt,
+        OUTBOUND_PAUSED_KEY, OUTBOUND_RESUME_COUNT_KEY, resumeCount,
         JSON.stringify({ ...event.value, [RECEIVED_WHILE_PAUSED_KEY]: true }), JSON.stringify(event.value),
         event.value.sender?.id ?? event.value.from?.id ?? event.value.mentioned_user_id ?? null, new Date().toISOString()));
   }

@@ -39,18 +39,31 @@ export async function isOutboundPaused(db: D1Database): Promise<boolean> {
  *  so it must never trigger an automated send, even if drained after unpausing. */
 export const RECEIVED_WHILE_PAUSED_KEY = '_receivedWhilePaused';
 
-/** Last resume time, so that deliveries still being queued across a
- *  pause/resume are held too. */
-export const OUTBOUND_RESUMED_AT_KEY = 'outbound_resumed_at';
+/** Counts resumes. A delivery whose count changed between receipt and insert
+ *  overlapped a pause, even though the resume sweep could not see it yet.
+ *  A counter rather than a time, so no clocks have to be compared. */
+export const OUTBOUND_RESUME_COUNT_KEY = 'outbound_resume_count';
+
+export async function readResumeCount(db: D1Database): Promise<string> {
+  return (await readSetting(db, OUTBOUND_RESUME_COUNT_KEY)) ?? '0';
+}
 
 export async function setOutboundPaused(db: D1Database, paused: boolean): Promise<void> {
-  // On resume, mark whatever is still queued first (including a backlog held by
-  // a worker version that did not mark events at ingestion).
-  if (!paused && await isOutboundPaused(db)) {
-    await setSettingValue(db, OUTBOUND_RESUMED_AT_KEY, new Date().toISOString());
-    await db.prepare(`UPDATE webhook_events SET payload=json_set(payload,'$.${RECEIVED_WHILE_PAUSED_KEY}',json('true')) WHERE status='pending' AND payload IS NOT NULL`).run();
-  }
-  await setSettingValue(db, OUTBOUND_PAUSED_KEY, paused ? '1' : '0');
+  if (paused) return setSettingValue(db, OUTBOUND_PAUSED_KEY, '1');
+  // Resume in one transaction: mark whatever is still queued (including a
+  // backlog held by a worker version that did not mark events at ingestion),
+  // count the resume, then clear the switch. The first two only apply when
+  // sending was actually paused.
+  const wasPaused = "EXISTS (SELECT 1 FROM integration_settings WHERE key=? AND value='1')";
+  await db.batch([
+    db.prepare(`UPDATE webhook_events SET payload=json_set(payload,'$.${RECEIVED_WHILE_PAUSED_KEY}',json('true')) WHERE status='pending' AND payload IS NOT NULL AND ${wasPaused}`)
+      .bind(OUTBOUND_PAUSED_KEY),
+    db.prepare(`INSERT INTO integration_settings(key,value) SELECT ?, '1' WHERE ${wasPaused}
+      ON CONFLICT(key) DO UPDATE SET value=CAST(integration_settings.value AS INTEGER)+1,updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')`)
+      .bind(OUTBOUND_RESUME_COUNT_KEY, OUTBOUND_PAUSED_KEY),
+    db.prepare("INSERT INTO integration_settings(key,value) VALUES(?,'0') ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')")
+      .bind(OUTBOUND_PAUSED_KEY),
+  ]);
 }
 
 /** 既定は ON（未設定='1'）。明示的に '0' を保存した場合のみ OFF。 */

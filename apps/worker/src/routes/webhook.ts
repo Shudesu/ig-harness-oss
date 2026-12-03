@@ -27,7 +27,7 @@ import { queueWebhookEvents, drainWebhookEvents } from '../services/webhook-queu
 import { hideCommentIfModerated } from '../lib/comment-moderation.js';
 import { enqueueCommentRuleJob, normalizeReplyMode, processCommentRuleJobs, resumeCommentJobs } from '../services/comment-rule-jobs.js';
 import { forwardLinkedInstagramEngagement } from '../services/line-mileage.js';
-import { isOutboundPaused, RECEIVED_WHILE_PAUSED_KEY } from '../services/human-touch.js';
+import { isOutboundPaused, readResumeCount, RECEIVED_WHILE_PAUSED_KEY } from '../services/human-touch.js';
 import type { IgAccount } from '@ig-harness/db';
 import type { Env } from '../index.js';
 
@@ -92,8 +92,8 @@ webhook.get('/webhook', async (c) => {
 
 // POST /webhook — Instagram webhook events
 webhook.post('/webhook', async (c) => {
-  // Taken before any await: the stop switch is judged from receipt, not insert.
-  const receivedAt = new Date().toISOString();
+  // Read first: the stop switch is judged from receipt, not from queue insert.
+  const resumeCount = await readResumeCount(c.env.DB);
   const rawBody = await c.req.text();
   const signature = c.req.header('X-Hub-Signature-256') ?? '';
   const db = c.env.DB;
@@ -155,7 +155,7 @@ webhook.post('/webhook', async (c) => {
     ];
     // Acknowledge only after durable ingestion succeeds. A D1 error returns
     // non-2xx and Meta can retry; previously accepted events deduplicate.
-    await queueWebhookEvents(db, account.id, events, receivedAt);
+    await queueWebhookEvents(db, account.id, events, resumeCount);
     c.executionCtx.waitUntil(recordWebhookReceived(db, account.id).catch(() => {}));
     accepted.push(account);
   }
@@ -253,9 +253,9 @@ export async function getOrRefreshFollower(db: D1Database, client: InstagramClie
 
 /** CONNECT: handshake, data only (nothing is sent): link the follower to the
  *  LINE uid carried by the tracked link. A CONNECT: older than the one already
- *  applied never replaces it. `initialOnly` is for late deliveries, which must
- *  not replace a link that may be newer than the message. */
-async function recordConnectLink(db: D1Database, text: string, followerId: number | string, timestamp: number, initialOnly = false): Promise<'linked' | 'superseded' | 'no_uid' | 'invalid'> {
+ *  applied never replaces it. `late` deliveries may only replace an existing
+ *  link when the stored send time shows that it is not newer. */
+async function recordConnectLink(db: D1Database, text: string, followerId: number | string, timestamp: number, late = false): Promise<'linked' | 'superseded' | 'no_uid' | 'invalid'> {
   const token = text.slice(8).trim();
   // Look up token in tracked_links (ref_code = token, destination contains uid)
   const link = await db
@@ -266,12 +266,13 @@ async function recordConnectLink(db: D1Database, text: string, followerId: numbe
   // Extract uid from destination URL
   const uid = new URL(link.destination_url).searchParams.get('uid');
   if (!uid) return 'no_uid';
-  const sentAt = Number.isFinite(timestamp) && timestamp > 0 ? Math.min(timestamp, Date.now()) : Date.now();
+  const timed = Number.isFinite(timestamp) && timestamp > 0;
+  const sentAt = timed ? Math.min(timestamp, Date.now()) : Date.now();
   // The ordering is checked inside the update so concurrent drains cannot slip between.
   const metadata = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
   const updated = await db
     .prepare(`UPDATE followers SET external_user_id = ?, metadata = json_set(${metadata}, '$.connect_sent_at', ?), updated_at = datetime('now')
-      WHERE id = ? AND COALESCE(json_extract(${metadata}, '$.connect_sent_at'), 0) <= ?${initialOnly ? ' AND external_user_id IS NULL' : ''}
+      WHERE id = ? AND COALESCE(json_extract(${metadata}, '$.connect_sent_at'), 0) <= ?${late ? ` AND (external_user_id IS NULL${timed ? ` OR json_extract(${metadata}, '$.connect_sent_at') IS NOT NULL` : ''})` : ''}
       RETURNING id`)
     .bind(uid, sentAt, followerId, sentAt)
     .first();
