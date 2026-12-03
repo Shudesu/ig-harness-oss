@@ -1,12 +1,8 @@
 import { sha256 } from '../lib/security.js';
 import { recordDeliveryFailure } from '../lib/delivery-failures.js';
-import { isOutboundPaused } from './human-touch.js';
+import { isOutboundPaused, RECEIVED_WHILE_PAUSED_KEY } from './human-touch.js';
 
 export type QueuedEvent = { account_id: string; event_key: string; kind: string; payload: string; subject_id: string | null };
-
-/** Payload marker: the event arrived while the stop switch was on, so it must
- *  never trigger an automated send, even if it is drained after unpausing. */
-export const RECEIVED_WHILE_PAUSED_KEY = '_receivedWhilePaused';
 
 export async function eventKey(kind: string, value: Record<string, any>): Promise<string | null> {
   if (kind === 'messaging' || kind === 'standby') {

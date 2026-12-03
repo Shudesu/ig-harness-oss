@@ -23,11 +23,11 @@ import type { IgAccountRef } from '../services/line-cross-link.js';
 import { listIgAccounts, getIgAccountById } from '@ig-harness/db';
 import { ensureDefaultAccount, pickAccountForEntry, toIgAccountRef, getAccountClient } from '../lib/accounts.js';
 import { recordWebhookReceived, recordSignatureFailure, recordSignatureSuccess } from '../lib/health.js';
-import { queueWebhookEvents, drainWebhookEvents, RECEIVED_WHILE_PAUSED_KEY } from '../services/webhook-queue.js';
+import { queueWebhookEvents, drainWebhookEvents } from '../services/webhook-queue.js';
 import { hideCommentIfModerated } from '../lib/comment-moderation.js';
 import { enqueueCommentRuleJob, normalizeReplyMode, processCommentRuleJobs, resumeCommentJobs } from '../services/comment-rule-jobs.js';
 import { forwardLinkedInstagramEngagement } from '../services/line-mileage.js';
-import { isOutboundPaused } from '../services/human-touch.js';
+import { isOutboundPaused, RECEIVED_WHILE_PAUSED_KEY } from '../services/human-touch.js';
 import type { IgAccount } from '@ig-harness/db';
 import type { Env } from '../index.js';
 
@@ -177,8 +177,8 @@ webhook.post('/webhook', async (c) => {
 export async function processQueuedWebhooks(db: D1Database, client: InstagramClient, account: IgAccount, workerUrl?: string, env?: CredentialEnv): Promise<void> {
   // Operator stop switch: keep receiving. Events are still drained while paused
   // so inbound DMs/comments are recorded, but every handler skips its automated
-  // sends. Events that arrived while paused carry a marker from ingestion, so
-  // even those still queued at resume time never trigger a reply.
+  // sends. Events that arrived while paused (or were still queued at resume
+  // time) carry a marker, so they never trigger a reply.
   await drainWebhookEvents(db, account.id, async (event) => {
     const { [RECEIVED_WHILE_PAUSED_KEY]: marker, ...value } = JSON.parse(event.payload);
     const held = marker === true;
@@ -250,8 +250,9 @@ export async function getOrRefreshFollower(db: D1Database, client: InstagramClie
 }
 
 /** CONNECT: handshake, data only (nothing is sent): link the follower to the
- *  LINE uid carried by the tracked link. */
-async function recordConnectLink(db: D1Database, text: string, followerId: number | string): Promise<'linked' | 'no_uid' | 'invalid'> {
+ *  LINE uid carried by the tracked link. `initialOnly` is for late deliveries,
+ *  which must not replace a link that may be newer than the message. */
+async function recordConnectLink(db: D1Database, text: string, followerId: number | string, initialOnly = false): Promise<'linked' | 'no_uid' | 'invalid'> {
   const token = text.slice(8).trim();
   // Look up token in tracked_links (ref_code = token, destination contains uid)
   const link = await db
@@ -263,7 +264,7 @@ async function recordConnectLink(db: D1Database, text: string, followerId: numbe
   const uid = new URL(link.destination_url).searchParams.get('uid');
   if (!uid) return 'no_uid';
   await db
-    .prepare("UPDATE followers SET external_user_id = ?, updated_at = datetime('now') WHERE id = ?")
+    .prepare(`UPDATE followers SET external_user_id = ?, updated_at = datetime('now') WHERE id = ?${initialOnly ? ' AND external_user_id IS NULL' : ''}`)
     .bind(uid, followerId)
     .run();
   return 'linked';
@@ -302,7 +303,7 @@ export async function handleMessagingEvent(
     // The queue payload is cleared after this, so an account link must not be
     // lost just because no confirmation DM can be sent.
     const text = event.message?.quick_reply?.payload ?? event.message?.text ?? '';
-    if (!observeOnly && text.startsWith('CONNECT:')) await recordConnectLink(db, text, follower.id);
+    if (!observeOnly && text.startsWith('CONNECT:')) await recordConnectLink(db, text, follower.id, true);
     return;
   }
   // Operator stop switch: inbound bookkeeping above still runs, but no

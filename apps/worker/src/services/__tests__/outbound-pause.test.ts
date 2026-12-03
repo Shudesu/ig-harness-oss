@@ -188,4 +188,37 @@ describe('outbound stop switch (U22) — batch processors', () => {
         expect(sqlite.prepare('SELECT external_user_id FROM followers').get()).toMatchObject({ external_user_id: 'line-1' });
         expect(client.sendText).not.toHaveBeenCalled();
     });
+
+    it('does not send for an unmarked backlog that is still queued when sending is resumed', async () => {
+        const { sqlite, db } = await testDatabase();
+        databases.push(sqlite);
+        sqlite.exec(`INSERT INTO ig_accounts(id,ig_user_id,access_token,is_default,created_at,updated_at) VALUES('a','111','test',1,'2026-01-01','2026-01-01');
+        INSERT INTO comment_rules(name,keyword,match_type,response_type,response_body,account_id) VALUES('r','guide','contains','text','{"text":"auto"}','a')`);
+        const { queueWebhookEvents } = await import('../webhook-queue.js');
+        // queued without a marker, as an older worker version left it while paused
+        await queueWebhookEvents(db, 'a', [{ kind: 'comments', value: { id: 'c1', text: 'guide', from: { id: 'u1', username: 'u1' }, media: { id: 'post' } } }]);
+        await setOutboundPaused(db, true);
+        await setOutboundPaused(db, false);
+        const { processQueuedWebhooks } = await import('../../routes/webhook.js');
+        const account = sqlite.prepare("SELECT * FROM ig_accounts WHERE id='a'").get();
+        await processQueuedWebhooks(db, {} as any, account as any);
+        expect(sqlite.prepare('SELECT status FROM webhook_events').get()).toMatchObject({ status: 'completed' });
+        expect(sqlite.prepare('SELECT COUNT(*) n FROM comment_rule_jobs').get()).toMatchObject({ n: 0 });
+        expect(sqlite.prepare("SELECT COUNT(*) n FROM messages_log WHERE direction='in'").get()).toMatchObject({ n: 1 });
+    });
+
+    it('does not let a late CONNECT: replace an existing link', async () => {
+        const { sqlite, db } = await testDatabase();
+        databases.push(sqlite);
+        sqlite.exec(`INSERT INTO ig_accounts(id,ig_user_id,access_token,is_default,created_at,updated_at) VALUES('a','111','test',1,'2026-01-01','2026-01-01');
+        INSERT INTO followers(id,igsid,account_id,last_inbound_at,external_user_id) VALUES(1,'u1','a','2020-01-01','line-new')`);
+        sqlite.prepare("INSERT INTO tracked_links(name,ref_code,destination_url) VALUES('l','tok','https://x.example/?uid=line-old')").run();
+        const { queueWebhookEvents } = await import('../webhook-queue.js');
+        await queueWebhookEvents(db, 'a', [{ kind: 'messaging', value: { sender: { id: 'u1' }, timestamp: Date.now() - 2 * 86_400_000, message: { mid: 'mid-old', text: 'CONNECT:tok' } } }]);
+        const client = { getUserProfile: vi.fn(async () => ({ username: 'u1' })) };
+        const { processQueuedWebhooks } = await import('../../routes/webhook.js');
+        const account = sqlite.prepare("SELECT * FROM ig_accounts WHERE id='a'").get();
+        await processQueuedWebhooks(db, client as any, account as any);
+        expect(sqlite.prepare('SELECT external_user_id FROM followers').get()).toMatchObject({ external_user_id: 'line-new' });
+    });
 });
