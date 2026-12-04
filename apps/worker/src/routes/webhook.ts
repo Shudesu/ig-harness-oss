@@ -514,7 +514,7 @@ export async function handleMessagingEvent(
   }
 }
 
-async function handleCommentEvent(
+export async function handleCommentEvent(
   db: D1Database,
   igClient: InstagramClient,
   value: { id: string; text: string; from: { id: string; username: string }; media: { id: string; media_product_type?: string }; created_time?: string },

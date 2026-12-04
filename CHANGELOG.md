@@ -60,6 +60,12 @@
 
 # Changelog
 
+## Unreleased — comment rule form
+
+### Fixed
+- コメントルール編集時に、画像 DM の URL が入力欄に読み込まれず、そのまま保存すると URL が消える問題を修正。
+- DM 本文・画像 URL が空、または画像 URL が https:// でないルールは、管理画面で保存できないようにした。
+
 ## [0.12.0] - 2026-07-23
 
 ### Added
