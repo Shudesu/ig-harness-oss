@@ -5,7 +5,7 @@ import { allowedBrowserOrigin, authenticateApiToken, CSRF_COOKIE, getAdminSessio
 
 export function isPublicRequest(path: string, method: string): boolean {
   const read = method === 'GET' || method === 'HEAD';
-  if (read && (['/webhook','/privacy','/privacy-policy','/terms-of-service','/data-deletion','/connect','/line','/docs','/openapi.json','/api/affiliates/click'].includes(path)
+  if (read && (['/webhook','/privacy','/privacy-policy','/terms-of-service','/data-deletion','/connect','/line','/admin/sso','/docs','/openapi.json','/api/affiliates/click'].includes(path)
     || /^\/(?:t|click|images)\//.test(path) || /^\/api\/forms\/[^/]+$/.test(path))) return true;
   return method === 'POST' && (['/webhook','/data-deletion','/api/auth/login','/api/auth/logout','/api/followers/link-line','/api/integrations/stripe/webhook'].includes(path)
     || /^\/api\/forms\/[^/]+\/submit$/.test(path));
