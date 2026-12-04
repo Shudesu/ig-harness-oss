@@ -1,6 +1,9 @@
 import type { HttpClient } from '../http.js'
 import type { ApiResponse, IgAccount, AddIgAccountInput, AccountConnectionReport } from '../types.js'
 
+/** The Worker waits up to 30s per Meta call and makes several in a row. */
+const CONNECTION_CHECK_DEADLINE_MS = 300_000
+
 /**
  * Instagram account management. Adding/deactivating requires the owner role;
  * listing requires owner or admin. Tokens are always returned masked.
@@ -14,7 +17,7 @@ export class AccountsResource {
   }
 
   async add(input: AddIgAccountInput): Promise<IgAccount & { verification?: string }> {
-    const res = await this.http.post<ApiResponse<IgAccount & { verification?: string }>>('/api/accounts', input)
+    const res = await this.http.post<ApiResponse<IgAccount & { verification?: string }>>('/api/accounts', input, { minTimeoutMs: CONNECTION_CHECK_DEADLINE_MS })
     return res.data
   }
 
@@ -36,7 +39,7 @@ export class AccountsResource {
 
   /** Re-run the webhook/permission check; subscribe=true also re-runs subscribed_apps. */
   async checkConnection(id: string, options: { subscribe?: boolean } = {}): Promise<AccountConnectionReport> {
-    const res = await this.http.post<ApiResponse<AccountConnectionReport>>(`/api/accounts/${encodeURIComponent(id)}/connection-check`, { subscribe: options.subscribe === true })
+    const res = await this.http.post<ApiResponse<AccountConnectionReport>>(`/api/accounts/${encodeURIComponent(id)}/connection-check`, { subscribe: options.subscribe === true }, { minTimeoutMs: CONNECTION_CHECK_DEADLINE_MS })
     return res.data
   }
 

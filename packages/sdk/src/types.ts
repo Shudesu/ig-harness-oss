@@ -870,11 +870,13 @@ export interface PublishingLimitInfo {
 }
 
 // ─── Instagram Accounts ─────────────────────────────────
-export type ConnectionCheckState = 'ok' | 'missing' | 'error' | 'skipped'
+export type ConnectionCheckState = 'ok' | 'missing' | 'error' | 'skipped' | 'unknown'
 export interface ConnectionCheckResult { state: ConnectionCheckState; message?: string | null }
 export interface AccountConnectionReport {
   checkedAt: string
   ok: boolean
+  /** true when a check timed out / Meta was unreachable and none is a confirmed failure: ok:false is then 'unverified' */
+  inconclusive?: boolean
   profile: ConnectionCheckResult & { username?: string | null }
   webhook: ConnectionCheckResult & { fields: string[]; missingFields: string[]; subscribedNow: boolean }
   permissions: { comments: ConnectionCheckResult; messages: ConnectionCheckResult }

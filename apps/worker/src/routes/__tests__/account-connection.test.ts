@@ -6,7 +6,7 @@ import { deliveryStatus } from '../delivery-status.js';
 import { gateFixture } from '../../test-utils/gate-fixture.js';
 import { checkAccountConnection, WEBHOOK_FIELDS } from '../../lib/account-connection.js';
 import { getHealthSnapshot } from '../../lib/health.js';
-import { InstagramApiError } from '@ig-harness/ig-sdk';
+import { InstagramApiError, InstagramTransportError } from '@ig-harness/ig-sdk';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -173,5 +173,66 @@ describe('connection-type aware required webhook fields', () => {
     expect(client.subscribeApp.mock.calls[0][0]).toEqual([...PAGE_FIELDS, 'mentions']);
     expect(report.webhook).toMatchObject({ state: 'ok', missingFields: [] });
     expect(report.ok).toBe(true);
+  });
+
+  it('reports a Meta timeout as 確認できず (unknown), not error, and never ok', async () => {
+    const client: any = { getMe: vi.fn(async () => ({ username: 'u' })), subscribeApp: vi.fn(), getSubscribedFields: vi.fn(async () => [...WEBHOOK_FIELDS]), probeConversations: vi.fn().mockRejectedValue(new InstagramTransportError(true)), getMyMedia: vi.fn(async () => []), probeMediaComments: vi.fn(), requiredWebhookFields: () => WEBHOOK_FIELDS };
+    const report = await checkAccountConnection(client, { subscribe: false });
+    expect(report.permissions.messages.state).toBe('unknown');
+    expect(report.permissions.messages.message).toContain('確認できず');
+    expect(report.inconclusive).toBe(true);
+    expect(report.ok).toBe(false);
+  });
+
+  it('a confirmed permission error stays error/missing and is not inconclusive', async () => {
+    const client: any = { getMe: vi.fn(async () => ({ username: 'u' })), subscribeApp: vi.fn(), getSubscribedFields: vi.fn(async () => [...WEBHOOK_FIELDS]), probeConversations: vi.fn().mockRejectedValue(new InstagramApiError('x', 403, 200)), getMyMedia: vi.fn(async () => []), probeMediaComments: vi.fn(), requiredWebhookFields: () => WEBHOOK_FIELDS };
+    const report = await checkAccountConnection(client, { subscribe: false });
+    expect(report.permissions.messages.state).toBe('missing');
+    expect(report.inconclusive).toBe(false);
+  });
+
+  const okClient = () => ({ getMe: vi.fn(async () => ({ username: 'u' })), subscribeApp: vi.fn(), getSubscribedFields: vi.fn(async (): Promise<string[]> => [...WEBHOOK_FIELDS]), probeConversations: vi.fn(async () => {}), getMyMedia: vi.fn(async () => [{ id: 'm1' }]), probeMediaComments: vi.fn(async () => {}), requiredWebhookFields: () => WEBHOOK_FIELDS });
+
+  it('a comments-only timeout is not reported as healthy', async () => {
+    const client: any = okClient();
+    client.probeMediaComments.mockRejectedValue(new InstagramTransportError(true));
+    const report = await checkAccountConnection(client, { subscribe: false });
+    expect(report.permissions.comments.state).toBe('unknown');
+    expect(report.ok).toBe(false);
+    expect(report.inconclusive).toBe(true);
+  });
+
+  it('a webhook read timeout lists no fields as missing', async () => {
+    const client: any = okClient();
+    client.getSubscribedFields.mockRejectedValue(new InstagramTransportError(true));
+    const report = await checkAccountConnection(client, { subscribe: false });
+    expect(report.webhook).toMatchObject({ state: 'unknown', missingFields: [] });
+  });
+
+  it('a confirmed failure is not hidden by another check timing out', async () => {
+    const client: any = okClient();
+    client.getSubscribedFields.mockResolvedValue([]);
+    client.probeConversations.mockRejectedValue(new InstagramTransportError(true));
+    const report = await checkAccountConnection(client, { subscribe: false });
+    expect(report.webhook.state).toBe('missing');
+    expect(report.ok).toBe(false);
+    expect(report.inconclusive).toBe(false);
+  });
+
+  it('does not overwrite the subscription when the current fields cannot be read', async () => {
+    const client: any = okClient();
+    client.getSubscribedFields.mockRejectedValueOnce(new InstagramTransportError(true));
+    const report = await checkAccountConnection(client, { subscribe: true });
+    expect(client.subscribeApp).not.toHaveBeenCalled();
+    expect(report.webhook.subscribedNow).toBe(false);
+  });
+
+  it('prefers a definite webhook read error over a subscribe timeout', async () => {
+    const client: any = okClient();
+    client.subscribeApp.mockRejectedValue(new InstagramTransportError(true));
+    client.getSubscribedFields.mockResolvedValueOnce([]).mockRejectedValue(new InstagramApiError('x', 403, 200));
+    const report = await checkAccountConnection(client, { subscribe: true });
+    expect(report.webhook.state).toBe('missing');
+    expect(report.inconclusive).toBe(false);
   });
 });

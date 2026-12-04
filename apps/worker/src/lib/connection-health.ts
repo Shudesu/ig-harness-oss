@@ -239,7 +239,9 @@ export async function runConnectionHealth(
       ? 'アカウント側の購読チェックがまだありません（「接続チェック」を実行してください）'
       : connection.webhook.state === 'ok'
         ? `アカウント側の購読 OK（${connection.webhook.fields.join(', ')}）`
-        : `アカウント側の購読に不足: ${connection.webhook.missingFields.join(', ')}`,
+        : connection.webhook.state === 'unknown'
+          ? `アカウント側の購読は確認できませんでした（${connection.webhook.message ?? 'Meta の応答なし'}）`
+          : `アカウント側の購読に不足: ${connection.webhook.missingFields.join(', ')}`,
     evidence: { fields: connection?.webhook.fields ?? [], missingFields: connection?.webhook.missingFields ?? [] },
     nextAction: connection?.webhook.state === 'missing'
       ? action('approve', '購読し直す（subscribed_apps）', { tool: 'check_account_connection', args: { accountId, resubscribe: true, confirm: true } })
@@ -254,7 +256,7 @@ export async function runConnectionHealth(
       ? '権限チェックがまだありません'
       : permStates.every((s) => s === 'ok' || s === 'skipped')
         ? 'DM・コメント権限は確認できています'
-        : `権限に問題: DM=${perms?.messages?.message ?? perms?.messages?.state ?? '-'} / コメント=${perms?.comments?.message ?? perms?.comments?.state ?? '-'}`,
+        : `${permStates.includes('unknown') && !permStates.includes('missing') && !permStates.includes('error') ? '権限を確認できませんでした' : '権限に問題'}: DM=${perms?.messages?.message ?? perms?.messages?.state ?? '-'} / コメント=${perms?.comments?.message ?? perms?.comments?.state ?? '-'}`,
     evidence: { messages: perms?.messages?.state ?? null, comments: perms?.comments?.state ?? null },
     nextAction: permStates.includes('missing')
       ? action('human_console', '該当 permission の承認状態を Meta アプリで確認する', { docs: 'Meta アプリ > App Review > Permissions and Features' })
