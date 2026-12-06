@@ -117,7 +117,8 @@ async function buildApp(secret: string) {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
-const SECRET = 'test-secret-xyz';
+const INSTAGRAM_SECRET = 'test-instagram-secret';
+const BASIC_APP_SECRET = 'test-basic-app-secret';
 const BODY = JSON.stringify({
   object: 'instagram',
   entry: [],
@@ -129,8 +130,8 @@ describe('POST /webhook signature enforcement', () => {
   });
 
   it('(a) returns 200 for a valid HMAC-SHA256 signature', async () => {
-    const { makeRequest } = await buildApp(SECRET);
-    const sig = await computeSignature(BODY, SECRET);
+    const { makeRequest } = await buildApp(INSTAGRAM_SECRET);
+    const sig = await computeSignature(BODY, INSTAGRAM_SECRET);
 
     const res = await makeRequest('/webhook', {
       method: 'POST',
@@ -144,14 +145,15 @@ describe('POST /webhook signature enforcement', () => {
     expect(res.status).toBe(200);
   });
 
-  it('(b) returns 403 for an invalid/wrong signature', async () => {
-    const { makeRequest } = await buildApp(SECRET);
+  it('(b) returns 403 when an Instagram-signed webhook is checked with the Basic app secret', async () => {
+    const { makeRequest } = await buildApp(BASIC_APP_SECRET);
+    const sig = await computeSignature(BODY, INSTAGRAM_SECRET);
 
     const res = await makeRequest('/webhook', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'X-Hub-Signature-256': 'sha256=' + 'a'.repeat(64),
+        'X-Hub-Signature-256': sig,
       },
       body: BODY,
     });
@@ -162,7 +164,7 @@ describe('POST /webhook signature enforcement', () => {
   });
 
   it('(c) returns 403 when X-Hub-Signature-256 header is missing', async () => {
-    const { makeRequest } = await buildApp(SECRET);
+    const { makeRequest } = await buildApp(INSTAGRAM_SECRET);
 
     const res = await makeRequest('/webhook', {
       method: 'POST',
@@ -176,7 +178,7 @@ describe('POST /webhook signature enforcement', () => {
   });
 
   it('(d) returns 403 when signature header is an empty string', async () => {
-    const { makeRequest } = await buildApp(SECRET);
+    const { makeRequest } = await buildApp(INSTAGRAM_SECRET);
 
     const res = await makeRequest('/webhook', {
       method: 'POST',

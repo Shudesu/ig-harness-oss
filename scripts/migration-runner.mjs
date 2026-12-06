@@ -137,6 +137,8 @@ export async function verifyLatestSchema(query) {
     followers: ['account_id','profile_fetched_at','last_inbound_at','messaging_owner'],
     staff_members: ['id','api_key','email','updated_at'],
     follower_scenarios: ['end_reason'],
+    line_harness_connections: ['id','is_default','created_at'],
+    comment_rules: ['account_id'],
     broadcast_runs: ['broadcast_id','started_at'],
     broadcast_recipients: ['broadcast_id','follower_id','status'],
     webhook_events: ['account_id','event_key','subject_id','status'],
