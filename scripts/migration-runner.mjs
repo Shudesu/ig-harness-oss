@@ -123,7 +123,9 @@ export async function runMigrations({ repoDir, runWrangler, remote, databaseName
       // Reads can be retried. A write timeout may already have committed, so
       // do not blindly replay migrations or backfills.
       const raw = read ? await retryD1Read(call) : await call();
-      const results = JSON.parse(raw);
+      // Wrangler 4.77 can print upload progress before JSON for --file calls.
+      const start = raw.search(/^\s*[\[{]/m);
+      const results = JSON.parse(start >= 0 ? raw.slice(start) : raw);
       const list = Array.isArray(results) ? results : [results];
       if (list.some((r) => r.success === false)) throw new Error('D1 returned an unsuccessful result');
       return list.flatMap((r) => r.results ?? []);
