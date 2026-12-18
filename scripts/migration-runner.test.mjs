@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { applyMigrations, splitSql } from './migration-runner.mjs';
+import { applyMigrations, runMigrations, splitSql } from './migration-runner.mjs';
 const repoDir = fileURLToPath(new URL('../', import.meta.url));
 function adapter(db, fail) {
   return { repoDir, log() {}, query: async (sql) => db.prepare(sql).all(), execute: async (sql) => {
@@ -12,6 +12,62 @@ function adapter(db, fail) {
     catch (error) { db.exec('ROLLBACK'); throw error; }
   } };
 }
+
+const uploadProgress = '├ Checking if file needs uploading\n│\n├ Uploading SQL file\n│\n╰ Upload complete\n';
+
+for (const prefix of ['', uploadProgress]) {
+  for (const arrayResult of [true, false]) {
+    test(`Wrangler adapter applies migrations with ${prefix ? 'progress-prefixed' : 'plain'} ${arrayResult ? 'array' : 'object'} JSON`, async (t) => {
+      const db = new DatabaseSync(':memory:');
+      t.after(() => db.close());
+      const { query, execute } = adapter(db);
+      let file;
+      const runWrangler = async (args) => {
+        let result;
+        if (args.at(-2) === '--command') {
+          result = { success: true, results: await query(args.at(-1)) };
+          return JSON.stringify(arrayResult ? [result] : result);
+        }
+        assert.equal(args.at(-2), '--file');
+        file = args.at(-1);
+        await execute(readFileSync(file, 'utf8'));
+        result = { success: true, results: [] };
+        return prefix + '  ' + JSON.stringify(arrayResult ? [result] : result, null, 2) + '\n';
+      };
+
+      const options = { repoDir, runWrangler, remote: true, log() {} };
+      await runMigrations(options);
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM ig_schema_migrations').get().n, 27);
+      await runMigrations(options);
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM ig_schema_migrations').get().n, 27);
+      assert.equal(existsSync(file), false);
+    });
+  }
+}
+
+for (const [name, output, expected] of [
+  ['failed array result', '[{"success":true},{"success":false}]', /D1 returned an unsuccessful result/],
+  ['failed object result', '{"success":false}', /D1 returned an unsuccessful result/],
+  ['malformed JSON', '[{"success":true}', SyntaxError],
+  ['missing JSON', '', SyntaxError],
+]) {
+  test(`Wrangler adapter rejects progress-prefixed ${name} without retrying writes`, async () => {
+    let calls = 0;
+    let file;
+    await assert.rejects(runMigrations({
+      repoDir, remote: true, log() {},
+      runWrangler: async (args) => {
+        calls++;
+        assert.equal(args.at(-2), '--file');
+        file = args.at(-1);
+        return uploadProgress + output;
+      },
+    }), expected);
+    assert.equal(calls, 1);
+    assert.equal(existsSync(file), false);
+  });
+}
+
 test('fresh install, second run, staff hashing and account ownership preservation', async () => {
   const db = new DatabaseSync(':memory:');
   await applyMigrations(adapter(db));
