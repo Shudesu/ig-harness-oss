@@ -5,7 +5,7 @@ import { accountsApi, type ConnectionReport, type IgAccountSummary } from '@/lib
 import CloudLoginCard from '@/components/settings/cloud-login-card'
 import ConnectionReportView from '@/components/connection-report'
 import { useAccount } from '@/contexts/account-context'
-import { accountFormProblem, cleanAppSecret, cleanIgUserId, cleanToken, cleanVerifyToken, friendlyApiMessage } from '@/lib/account-form'
+import { accountFormProblem, cleanAppSecret, cleanIgUserId, cleanToken, cleanVerifyToken, friendlyApiMessage, accountActionProblem, ACCOUNT_ACTION_COOLDOWN_MS } from '@/lib/account-form'
 
 const ACCENT = '#E1306C'
 const APP_SECRET_LOCATION_HINT = 'Meta アプリのダッシュボード → ユースケース → Instagram の API 設定 画面上部の「Instagram app secret」（Facebook ログインの場合は アプリの設定 → ベーシック → アプリシークレット）。貼り付けた空白・改行は自動で除きます。'
@@ -137,6 +137,7 @@ export default function IgAccountsSection() {
   }
 
   const [subscribingId, setSubscribingId] = useState<string | null>(null)
+  const [subscribeCooldown, setSubscribeCooldown] = useState<{ id: string } | null>(null)
   const [notice, setNotice] = useState('')
 
   const handleCredSave = async (account: IgAccountSummary) => {
@@ -156,7 +157,7 @@ export default function IgAccountsSection() {
       setNotice('保存し、接続チェックを再実行しました。')
       await reloadAll()
     } catch (err) {
-      setError(err instanceof Error ? err.message : '資格情報の保存に失敗しました')
+      setError(err instanceof Error ? accountActionProblem(err.message) : '資格情報の保存に失敗しました')
     } finally {
       setCredSaving(false)
     }
@@ -169,7 +170,10 @@ export default function IgAccountsSection() {
       const result = await accountsApi.subscribeWebhooks(account.id)
       setNotice(`Webhook購読を設定しました（${result.fields.join(', ')}）`)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Webhook購読に失敗しました')
+      setError(err instanceof Error ? accountActionProblem(err.message) : 'Webhook購読に失敗しました')
+      // 短い間に同じ操作を繰り返しても結果は変わらないので、少しだけ押せなくする
+      setSubscribeCooldown({ id: account.id })
+      window.setTimeout(() => setSubscribeCooldown(null), ACCOUNT_ACTION_COOLDOWN_MS)
     } finally {
       setSubscribingId(null)
     }
@@ -185,7 +189,7 @@ export default function IgAccountsSection() {
       await accountsApi.update(account.id, { isActive: next })
       await reloadAll()
     } catch (err) {
-      setError(err instanceof Error ? err.message : '状態の変更に失敗しました')
+      setError(err instanceof Error ? accountActionProblem(err.message) : '状態の変更に失敗しました')
     }
   }
 
@@ -358,10 +362,10 @@ export default function IgAccountsSection() {
                             <button
                               type="button"
                               onClick={() => handleSubscribe(account)}
-                              disabled={subscribingId === account.id}
+                              disabled={subscribingId === account.id || subscribeCooldown?.id === account.id}
                               className="px-2 py-1 text-xs text-kumo-subtle bg-kumo-base border border-kumo-line rounded hover:bg-kumo-canvas whitespace-nowrap disabled:opacity-50"
                             >
-                              {subscribingId === account.id ? '...' : 'Webhook購読'}
+                              {subscribingId === account.id ? '...' : subscribeCooldown?.id === account.id ? '少し待ってください' : 'Webhook購読'}
                             </button>
                           )}
                           {/* デフォルトアカウントは停止不可（API でも 400） */}
