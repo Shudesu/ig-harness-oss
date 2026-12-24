@@ -81,7 +81,7 @@ export default function DeliveryGuardrails() {
                     既読＋入力中を自動DMに付ける：{data.presenceEnabled ? 'ON' : 'OFF'}（既定ON）
                 </button>
             </div>
-            <p className="text-xs text-kumo-subtle">停止中は新規の自動送信を行わず、待ち行列は停止解除後に再開します。</p>
+            <p className="text-xs text-kumo-subtle">停止中もコメント・DMの受信と記録は続きます。キャンペーン・コメントルール・シナリオ・一斉送信の自動送信だけを止めます。停止中に受信した分は、再開しても送信されません（再開後に届いたものから動きます）。</p>
         </>}
     </section>;
 }

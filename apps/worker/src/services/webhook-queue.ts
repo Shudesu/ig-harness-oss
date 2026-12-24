@@ -1,5 +1,6 @@
 import { sha256 } from '../lib/security.js';
 import { recordDeliveryFailure } from '../lib/delivery-failures.js';
+import { isOutboundPaused, RECEIVED_WHILE_PAUSED_KEY } from './human-touch.js';
 
 export type QueuedEvent = { account_id: string; event_key: string; kind: string; payload: string; subject_id: string | null };
 
@@ -16,12 +17,13 @@ export async function eventKey(kind: string, value: Record<string, any>): Promis
 
 export async function queueWebhookEvents(db: D1Database, accountId: string, events: Array<{ kind: string; value: Record<string, any> }>): Promise<void> {
   const statements: D1PreparedStatement[] = [];
+  const paused = await isOutboundPaused(db);
   for (const event of events) {
     const key = await eventKey(event.kind, event.value);
     if (!key) continue;
     statements.push(db.prepare(`INSERT OR IGNORE INTO webhook_events
       (account_id, event_key, kind, payload, subject_id, status, received_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)`)
-      .bind(accountId, key, event.kind, JSON.stringify(event.value), event.value.sender?.id ?? event.value.from?.id ?? event.value.mentioned_user_id ?? null, new Date().toISOString()));
+      .bind(accountId, key, event.kind, JSON.stringify(paused ? { ...event.value, [RECEIVED_WHILE_PAUSED_KEY]: true } : event.value), event.value.sender?.id ?? event.value.from?.id ?? event.value.mentioned_user_id ?? null, new Date().toISOString()));
   }
   // Keep each batch below D1's variable/query budget, even for large deliveries.
   for (let i = 0; i < statements.length; i += 25) await db.batch(statements.slice(i, i + 25));
