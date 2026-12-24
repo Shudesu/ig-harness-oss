@@ -34,12 +34,45 @@ function formatExpiry(
   });
 }
 
+/** 設定画面の先頭に「次にやること」を1つだけ出す。 */
+function NextStep({ rows, loading, isOwner, cloudLoginAvailable }: { rows: IgAccountSummary[]; loading: boolean; isOwner: boolean; cloudLoginAvailable: boolean }) {
+  if (loading) return null
+  let text: string
+  let href: string | null = null
+  let label = ''
+  if (!isOwner) {
+    text = rows.length === 0 ? 'Instagram はまだつながっていません。オーナーに「アカウントを追加」を頼んでください。' : 'アカウントの管理はオーナーが行います。ここでは状態を見られます。'
+  } else if (rows.length === 0) {
+    text = cloudLoginAvailable ? 'まず「Instagramでログイン」を押して、「許可」を選んでください。' : 'まず、アクセストークンを貼って「アカウントを追加」を押してください。'
+    href = cloudLoginAvailable ? '#ig-cloud-login' : '#ig-add-account'
+    label = cloudLoginAvailable ? 'ログインへ進む' : '追加欄へ進む'
+  } else if (rows.some((r) => r.isActive && !r.hasAppSecret)) {
+    text = 'AppSecret✗ の行があります。その行の「資格情報を編集」で App Secret を入れて保存してください。'
+  } else {
+    text = 'つながっています。次は「接続状態」で、コメントとDMが届く状態か確認してください。'
+    href = '/connection/'
+    label = '接続状態を見る'
+  }
+  return (
+    <div className="mb-4 rounded-lg border border-pink-200 bg-pink-50/50 px-4 py-3" role="status">
+      <p className="text-[11px] font-semibold text-kumo-subtle">次にやること</p>
+      <p className="text-sm text-kumo-default mt-0.5">{text}</p>
+      {href && (
+        <a href={href} className="inline-block mt-2 rounded-lg px-4 py-2 text-sm font-semibold text-white" style={{ backgroundColor: ACCENT }}>
+          {label}
+        </a>
+      )}
+    </div>
+  )
+}
+
 export default function IgAccountsSection() {
   const { refreshAccounts } = useAccount()
   const [rows, setRows] = useState<IgAccountSummary[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [isOwner, setIsOwner] = useState(false)
+  const [cloudLoginAvailable, setCloudLoginAvailable] = useState(false)
 
   // New account form
   const [igUserId, setIgUserId] = useState('')
@@ -194,7 +227,7 @@ export default function IgAccountsSection() {
       <div className="mb-4">
         <h2 className="text-sm font-semibold text-kumo-default">📷 Instagram アカウント</h2>
         <p className="text-[11px] text-kumo-subtle mt-1">
-          複数の IG アカウントを登録すると、サイドバーの切替で各アカウントのデータを管理できます
+          つないだアカウントは、サイドバーで切り替えられます
         </p>
       </div>
 
@@ -210,7 +243,9 @@ export default function IgAccountsSection() {
         </div>
       )}
 
-      <CloudLoginCard isOwner={isOwner} onChanged={reloadAll} />
+      <NextStep rows={rows} loading={loading} isOwner={isOwner} cloudLoginAvailable={cloudLoginAvailable} />
+
+      <CloudLoginCard isOwner={isOwner} onChanged={reloadAll} onAvailable={setCloudLoginAvailable} />
 
       {/* 一覧 */}
       {loading ? (
@@ -391,9 +426,17 @@ export default function IgAccountsSection() {
 
       {/* 追加フォーム（owner のみ） */}
       {isOwner && (
-        <div className="mt-5 pt-5 border-t border-kumo-line">
+        <div id="ig-add-account" className="mt-5 pt-5 border-t border-kumo-line">
           <h3 className="text-xs font-semibold text-kumo-default mb-3">アカウントを追加</h3>
-          <p className="text-xs text-kumo-subtle mb-3">保存前にInstagramへ接続し、User IDを確認します。DM・コメント・投稿の権限はMeta側でも確認してください。長期トークンを使用してください。EAAで始まるトークン（新しいMetaアプリの「統合ログイン」）は自動で統合ログイン扱いになり、IG User ID を空欄にするとFacebookページ経由で探します。見つからないときはMetaアプリ画面に出ている Instagram のIDを入れてください。追加後に「Webhook購読」を押してください。</p>
+          <ol className="text-xs text-kumo-default mb-2 list-decimal pl-5 space-y-0.5">
+            <li>アクセストークンを下の欄に貼る</li>
+            <li>「アカウントを追加」を押す</li>
+            <li>追加した行の「Webhook購読」を押す（下のチェックが入っていれば自動）</li>
+          </ol>
+          <details className="mb-3 text-[11px] text-kumo-subtle">
+            <summary className="cursor-pointer">詳しい説明（困ったときだけ）</summary>
+            <p className="mt-1">保存前にInstagramへ接続し、User IDを確認します。DM・コメント・投稿の権限はMeta側でも確認してください。長期トークンを使用してください。EAAで始まるトークン（新しいMetaアプリの「統合ログイン」）は自動で統合ログイン扱いになり、IG User ID を空欄にするとFacebookページ経由で探します。見つからないときはMetaアプリ画面に出ている Instagram のIDを入れてください。</p>
+          </details>
           <div className="space-y-3">
             <div className="grid grid-cols-1 gap-3">
               <div>
