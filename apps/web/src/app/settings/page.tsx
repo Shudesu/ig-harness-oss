@@ -89,7 +89,7 @@ export default function SettingsPage() {
 
   return (
     <div>
-      <Header title="設定" description="Instagram アカウントと外部サービスの連携を管理" />
+      <Header title="設定" description="Instagram をつなぐ画面です。いちばん上の「次にやること」から進めてください" />
 
       {error && (
         <div className="mb-4 bg-red-50 border border-red-200 rounded-lg px-4 py-3 text-sm text-red-700 max-w-2xl">
@@ -105,7 +105,7 @@ export default function SettingsPage() {
         <section className="bg-kumo-base rounded-xl border border-kumo-line p-6">
           <div className="flex items-center justify-between mb-4">
             <div>
-              <h2 className="text-sm font-semibold text-kumo-default">🔗 LINE Harness 接続先</h2>
+              <h2 className="text-sm font-semibold text-kumo-default">🔗 LINE Harness 接続先（LINEと連携するときだけ）</h2>
               <p className="text-[11px] text-kumo-subtle mt-1">
                 特典DMのリンクは、選ばれた接続先の tracked link を経由してクリック計測＋LINE連携
               </p>
