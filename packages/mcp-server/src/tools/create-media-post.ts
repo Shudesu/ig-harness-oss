@@ -25,6 +25,10 @@ export function registerCreateMediaPost(server: McpServer): void {
             thumb_offset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional().describe(
               "Reel only: cover frame position in milliseconds (0 = first frame), within video duration. Choose this OR cover_url.",
             ),
+            trial_graduation: z.enum(["MANUAL", "SS_PERFORMANCE"]).optional().describe(
+              "Reel only: publish as a trial reel, shown to non-followers first. MANUAL: share with followers from the Instagram app. " +
+                "SS_PERFORMANCE: Meta shares it with followers automatically when it performs well. Omit for a normal reel.",
+            ),
           }),
         )
         .min(1)
@@ -42,8 +46,8 @@ export function registerCreateMediaPost(server: McpServer): void {
         const client = getClient();
         const post = await client.mediaPosts.create({
           postType: post_type,
-          media: media.map(({ url, type, cover_url, thumb_offset }) => ({
-            url, type, coverUrl: cover_url, thumbOffset: thumb_offset,
+          media: media.map(({ url, type, cover_url, thumb_offset, trial_graduation }) => ({
+            url, type, coverUrl: cover_url, thumbOffset: thumb_offset, trialGraduation: trial_graduation,
           })),
           caption,
           scheduledAt: scheduled_at,

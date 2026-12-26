@@ -59,6 +59,7 @@ export default function PostsPage() {
   const [thumbSeconds, setThumbSeconds] = useState('0')
   const [videoDuration, setVideoDuration] = useState<number | null>(null)
   const [coverUploading, setCoverUploading] = useState(false)
+  const [trial, setTrial] = useState<'' | 'MANUAL' | 'SS_PERFORMANCE'>('')
   const [caption, setCaption] = useState('')
   const [mode, setMode] = useState<'now' | 'schedule'>('now')
   const [scheduledAt, setScheduledAt] = useState('')
@@ -149,6 +150,7 @@ export default function PostsPage() {
         ...item,
         ...(coverMode === 'image' ? { coverUrl } : {}),
         ...(coverMode === 'frame' ? { thumbOffset: offset } : {}),
+        ...(trial ? { trialGraduation: trial } : {}),
       }))
     }
     setSubmitting(true)
@@ -163,6 +165,7 @@ export default function PostsPage() {
       setCoverMode('auto')
       setCoverUrl('')
       setThumbSeconds('0')
+      setTrial('')
       setVideoDuration(null)
       setCaption('')
       setScheduledAt('')
@@ -344,6 +347,18 @@ export default function PostsPage() {
             </fieldset>
           )}
 
+          {postType === 'reel' && (
+            <fieldset disabled={submitting} style={{ border: '1px solid #E5E7EB', borderRadius: 8, padding: 12, margin: '16px 0' }}>
+              <legend style={{ fontSize: 14, fontWeight: 600 }}>最初に見せる相手</legend>
+              <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', fontSize: 13 }}>
+                <label><input type="radio" name="reel-trial" checked={trial === ''} onChange={() => setTrial('')} /> 全員（通常のリール）</label>
+                <label><input type="radio" name="reel-trial" checked={trial === 'SS_PERFORMANCE'} onChange={() => setTrial('SS_PERFORMANCE')} /> フォロワー以外（伸びたら自動で全員へ）</label>
+                <label><input type="radio" name="reel-trial" checked={trial === 'MANUAL'} onChange={() => setTrial('MANUAL')} /> フォロワー以外（全員への公開は手動）</label>
+              </div>
+              {trial && <p style={{ fontSize: 12, color: '#6B7280', marginTop: 8 }}>Instagramの「トライアルリール」として公開します。{trial === 'MANUAL' && '全員への公開はInstagramアプリで行います。'}アカウントでトライアルリールが使えない場合は投稿に失敗します。</p>}
+            </fieldset>
+          )}
+
           {postType !== 'story' && (
             <textarea
               value={caption}
@@ -417,6 +432,7 @@ export default function PostsPage() {
                     {post.postType === 'reel' && (
                       <p style={{ fontSize: 12, color: '#6B7280', margin: '4px 0' }}>
                         {post.media[0]?.coverUrl ? '表紙: アップロード画像' : post.media[0]?.thumbOffset !== undefined ? `表紙: 動画の${post.media[0].thumbOffset / 1000}秒` : '表紙: 自動'}
+                        {post.media[0]?.trialGraduation && ` / トライアル（${post.media[0].trialGraduation === 'MANUAL' ? '手動で全員へ' : '伸びたら自動で全員へ'}）`}
                       </p>
                     )}
                     {post.caption && (

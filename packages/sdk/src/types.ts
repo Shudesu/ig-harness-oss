@@ -838,6 +838,11 @@ export interface MediaPostMediaItem {
   coverUrl?: string
   /** Reel only: frame position in milliseconds. Choose this OR coverUrl. */
   thumbOffset?: number
+  /**
+   * Reel only: publish as a trial reel (shown to non-followers first).
+   * MANUAL = share with followers from the Instagram app, SS_PERFORMANCE = shared automatically when it performs well.
+   */
+  trialGraduation?: 'MANUAL' | 'SS_PERFORMANCE'
 }
 
 export interface MediaPost {

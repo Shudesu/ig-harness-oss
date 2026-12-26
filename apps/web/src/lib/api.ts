@@ -835,6 +835,8 @@ export interface MediaPostMediaItem {
   coverUrl?: string
   /** Reel only: frame position in milliseconds. Choose this OR coverUrl. */
   thumbOffset?: number
+  /** Reel only: trial reel (non-followers first) and how it reaches followers. */
+  trialGraduation?: 'MANUAL' | 'SS_PERFORMANCE'
 }
 
 export interface MediaPostApi {
@@ -868,9 +870,10 @@ export const mediaPostsApi = {
     const res = await fetchApi<ApiResponse<MediaPostApi>>('/api/media-posts', {
       method: 'POST',
       body: JSON.stringify({
-        post_type: input.postType,
-        media: input.media.map(({ url, type, coverUrl, thumbOffset }) => ({
-          url, type, cover_url: coverUrl, thumb_offset: thumbOffset,
+        // 未対応の Worker が通常のリールとして公開しないよう、専用の種類で送る
+        post_type: input.postType === 'reel' && input.media.some((item) => item.trialGraduation) ? 'trial_reel' : input.postType,
+        media: input.media.map(({ url, type, coverUrl, thumbOffset, trialGraduation }) => ({
+          url, type, cover_url: coverUrl, thumb_offset: thumbOffset, trial_graduation: trialGraduation,
         })),
         caption: input.caption,
         scheduled_at: input.scheduledAt,

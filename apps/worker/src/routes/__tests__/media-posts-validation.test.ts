@@ -71,6 +71,18 @@ describe('reel cover validation', () => {
   });
 });
 
+describe('trial reels', () => {
+  it.each(['MANUAL', 'SS_PERFORMANCE'] as const)('accepts %s on a reel', (trialGraduation) => {
+    expect(validateMediaPostInput('reel', [{ ...vid, trialGraduation }])).toBeNull();
+  });
+  it.each(['story', 'feed_image', 'carousel'] as const)('rejects a trial on %s', (postType) => {
+    expect(validateMediaPostInput(postType, [{ ...img, trialGraduation: 'MANUAL' }])).toMatch(/リール専用/);
+  });
+  it.each(['', 'manual', 'AUTO', null, true, {}])('rejects invalid strategy %s instead of publishing a normal reel', (trialGraduation) => {
+    expect(validateMediaPostInput('reel', [{ ...vid, trialGraduation } as never])).toMatch(/trialGraduation/);
+  });
+});
+
 describe('normalizeScheduledAt', () => {
   it('interprets an offset-less string as JST', () => {
     const result = normalizeScheduledAt('2026-07-24T09:00:00');
