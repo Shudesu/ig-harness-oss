@@ -38,3 +38,28 @@ export function accountFormProblem(igUserId: string, accessToken: string): strin
 export function friendlyApiMessage(message: string): string {
   return message.replace(/^API error:? ?\d*:? ?/, '').trim() || message
 }
+
+/**
+ * 接続まわりの操作（Webhook購読・資格情報の保存・停止/有効化）が弾かれたときの文言。
+ * 英語のAPIメッセージをそのまま出さず、「次にやること」を1つだけ返す。
+ * 同じ操作を繰り返しても直らないものは、その旨を先頭に出す。
+ */
+export function accountActionProblem(message: string): string {
+  const m = friendlyApiMessage(message)
+  const code = /code (\d+)/.exec(m)?.[1]
+  if (/^Webhook subscription failed/i.test(m)) {
+    if (code === '190' || code === '401' || code === '400') {
+      return 'Webhook購読ができませんでした。トークンの期限切れが原因のことが多いです。同じボタンを繰り返さず、先に「トークン更新」で新しいトークンを保存してください。'
+    }
+    return 'Webhook購読ができませんでした。同じボタンを繰り返さず、Metaアプリの「Webhook」設定を開き、メッセージとコメントの購読が入っているか確認してください。'
+  }
+  if (/Webhook subscription is incomplete/i.test(m)) return 'Webhook購読が途中までしか設定できませんでした。「トークン更新」でトークンを保存し直してから、もう一度お試しください。'
+  if (/Could not reach Meta/i.test(m)) return 'Instagram（Meta）につながりませんでした。1分ほど待ってから、もう一度押してください。'
+  if (/default account cannot be deactivated/i.test(m)) return 'デフォルトのアカウントは停止できません。別のアカウントをデフォルトにしてから停止してください。'
+  if (/inactive|deactivated/i.test(m)) return 'このアカウントは停止中です。先に「有効化」を押してください。'
+  if (/account not found/i.test(m)) return 'アカウントが見つかりません。ページを再読み込みしてください。'
+  return m
+}
+
+/** 失敗した操作を連打させないための待ち時間（ミリ秒）。 */
+export const ACCOUNT_ACTION_COOLDOWN_MS = 8000
