@@ -96,10 +96,24 @@ describe('InstagramClient content publishing', () => {
     expect(params.has('thumb_offset')).toBe(false);
   });
 
+  it.each(['MANUAL', 'SS_PERFORMANCE'] as const)('sends trial_params as JSON for a %s trial reel', async (trialGraduation) => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ id: 'reel' }));
+    await client.createMediaContainer({ mediaType: 'REELS', videoUrl: 'https://example.com/v.mp4', trialGraduation });
+    const params = new URL(fetchMock.mock.calls[0][0] as string).searchParams;
+    expect(JSON.parse(params.get('trial_params')!)).toEqual({ graduation_strategy: trialGraduation });
+  });
+
+  it.each(['STORIES', 'VIDEO', 'CAROUSEL', undefined] as const)('does not send trial_params for %s', async (mediaType) => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ id: 'other' }));
+    await client.createMediaContainer({ mediaType, trialGraduation: 'MANUAL' });
+    expect(new URL(fetchMock.mock.calls[0][0] as string).searchParams.has('trial_params')).toBe(false);
+  });
+
   it('preserves the default reel request without cover options', async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ id: 'reel' }));
     await client.createMediaContainer({ mediaType: 'REELS', videoUrl: 'https://example.com/v.mp4' });
     const params = new URL(fetchMock.mock.calls[0][0] as string).searchParams;
+    expect(params.has('trial_params')).toBe(false);
     expect(params.has('cover_url')).toBe(false);
     expect(params.has('thumb_offset')).toBe(false);
   });

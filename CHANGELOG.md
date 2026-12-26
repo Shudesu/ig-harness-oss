@@ -1,3 +1,8 @@
+## Unreleased — トライアルリール
+
+- リールを「トライアルリール」（まずフォロワー以外に表示）として公開できるようにした。`POST /api/media-posts` に `post_type: trial_reel` を指定し、`media[0].trial_graduation` に `MANUAL`（Instagramアプリで手動で全員へ）か `SS_PERFORMANCE`（伸びたら自動で全員へ）を指定する。SDK・MCP・管理画面にも対応。省略時は従来どおり通常のリール。DB migration なし。
+- 未対応の旧Workerは `trial_reel` を拒否するため、通常のリールとして全員に公開されることはない。保存・応答の `postType` は `reel` のままで、`media[0].trialGraduation` で見分ける。
+
 ## Unreleased — Cloud ログイン接続（T-727）
 
 - **「Instagramでログイン」（Cloud 経由 OAuth）**: 設定画面にボタンを追加。Instagram で「許可」するだけで接続され、Cloud が取得・長期化・更新したトークンをテナントが pull（`GET {CLOUD_CONNECT_URL}/api/tenant/connect/ig`）して、手入力と同じ検証・暗号化・upsert 経路で保存する。`GET /api/cloud-connect/status` / `POST /api/cloud-connect/sync`（owner）。トークンは応答・ログに出さない。

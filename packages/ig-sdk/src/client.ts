@@ -609,6 +609,9 @@ export class InstagramClient {
     if (params.mediaType === 'REELS') {
       if (params.coverUrl) qs.set('cover_url', params.coverUrl);
       else if (params.thumbOffset !== undefined) qs.set('thumb_offset', String(params.thumbOffset));
+      if (params.trialGraduation) {
+        qs.set('trial_params', JSON.stringify({ graduation_strategy: params.trialGraduation }));
+      }
     }
     const result=await this.request<{id:string}>('POST', `/${this.igUserId}/media?${qs.toString()}`);
     if (typeof result?.id!=='string' || !result.id) throw new InstagramTransportError(false);

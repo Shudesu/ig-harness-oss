@@ -227,7 +227,15 @@ export interface CreateContainerParams {
   coverUrl?: string;
   /** REELS only. Cover frame position in milliseconds, including 0. */
   thumbOffset?: number;
+  /**
+   * REELS only. Publishes as a trial reel (shown to non-followers first).
+   * MANUAL = shared with followers only from the Instagram app,
+   * SS_PERFORMANCE = Meta shares it with followers when it performs well.
+   */
+  trialGraduation?: TrialGraduation;
 }
+
+export type TrialGraduation = 'MANUAL' | 'SS_PERFORMANCE';
 
 export interface ContainerStatus {
   id: string;

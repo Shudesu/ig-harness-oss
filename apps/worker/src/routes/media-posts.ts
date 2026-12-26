@@ -18,6 +18,7 @@ import { kickImmediate } from '../services/media-publish.js';
 import type { Env } from '../index.js';
 
 const POST_TYPES: MediaPostType[] = ['feed_image', 'carousel', 'reel', 'story'];
+const TRIAL_GRADUATIONS: unknown[] = ['MANUAL', 'SS_PERFORMANCE'];
 const STATUSES: MediaPostStatus[] = ['scheduled', 'processing', 'published', 'failed', 'canceled'];
 
 function serializeMediaPost(row: MediaPost) {
@@ -86,6 +87,12 @@ export function validateMediaPostInput(
         return 'thumbOffset は0以上の整数（ミリ秒）を指定してください';
       }
     }
+    if (item.trialGraduation !== undefined) {
+      if (postType !== 'reel') return 'trialGraduation はリール専用です';
+      if (!TRIAL_GRADUATIONS.includes(item.trialGraduation)) {
+        return `trialGraduation は ${TRIAL_GRADUATIONS.join(' / ')} のどちらかを指定してください`;
+      }
+    }
   }
   switch (postType) {
     case 'feed_image':
@@ -146,8 +153,8 @@ mediaPosts.post('/api/media-posts', async (c) => {
   const account = await resolveAccount(c);
   if (!account) return c.json({ success: false, error: 'account not found' }, 404);
   let body: {
-    post_type?: MediaPostType;
-    media?: Array<{ url: string; type: 'image' | 'video'; cover_url?: string; thumb_offset?: number }>;
+    post_type?: MediaPostType | 'trial_reel';
+    media?: Array<{ url: string; type: 'image' | 'video'; cover_url?: string; thumb_offset?: number; trial_graduation?: MediaPostMediaItem['trialGraduation'] }>;
     caption?: string;
     scheduled_at?: string;
   };
@@ -164,8 +171,16 @@ mediaPosts.post('/api/media-posts', async (c) => {
     type: item.type,
     coverUrl: item.cover_url,
     thumbOffset: item.thumb_offset,
+    trialGraduation: item.trial_graduation,
   })) : [];
-  const validationError = validateMediaPostInput(body.post_type as MediaPostType, media);
+  // Trial reels use their own wire type so that a Worker without trial support
+  // rejects them instead of publishing a normal reel to followers.
+  const isTrial = body.post_type === 'trial_reel';
+  if (isTrial !== media.some((item) => item?.trialGraduation !== undefined)) {
+    return c.json({ success: false, error: 'トライアルリールは post_type: trial_reel と media[0].trial_graduation（MANUAL / SS_PERFORMANCE）を一緒に指定してください' }, 400);
+  }
+  const postType = (isTrial ? 'reel' : body.post_type) as MediaPostType;
+  const validationError = validateMediaPostInput(postType, media);
   if (validationError) return c.json({ success: false, error: validationError }, 400);
   let normalizedScheduledAt: string | null = null;
   if (body.scheduled_at) {
@@ -178,7 +193,7 @@ mediaPosts.post('/api/media-posts', async (c) => {
   const immediate = !body.scheduled_at;
   const post = await createMediaPost(c.env.DB, {
     accountId: account.id,
-    postType: body.post_type as MediaPostType,
+    postType,
     media,
     caption: body.caption ?? null,
     // Normalize to JST (+09:00) — due-check is a SQL string compare, so a
