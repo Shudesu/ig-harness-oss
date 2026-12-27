@@ -25,7 +25,7 @@ IG Harness本体のソフトウェア利用料は **0円** です。Cloudflare�
 
 > 📖 **セットアップガイド (スクショ付き完全版)**: <https://harness-wiki.pages.dev/article/ig-harness-complete-setup-guide>
 
-**現バージョン**: v0.12.0 ・ MIT License ・ TypeScript / Cloudflare Workers + D1 + R2
+**現バージョン**: v0.13.0 ・ MIT License ・ TypeScript / Cloudflare Workers + D1 + R2
 
 ---
 

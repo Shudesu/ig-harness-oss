@@ -1,4 +1,4 @@
-## Unreleased — トライアルリール
+## 0.13.0（2026-12-26）— トライアルリール
 
 - リールを「トライアルリール」（まずフォロワー以外に表示）として公開できるようにした。`POST /api/media-posts` に `post_type: trial_reel` を指定し、`media[0].trial_graduation` に `MANUAL`（Instagramアプリで手動で全員へ）か `SS_PERFORMANCE`（伸びたら自動で全員へ）を指定する。SDK・MCP・管理画面にも対応。省略時は従来どおり通常のリール。DB migration なし。
 - 未対応の旧Workerは `trial_reel` を拒否するため、通常のリールとして全員に公開されることはない。保存・応答の `postType` は `reel` のままで、`media[0].trialGraduation` で見分ける。
