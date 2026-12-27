@@ -1,6 +1,6 @@
 import { it, expect, vi } from 'vitest';
 import { createMediaPost, getMediaPostById } from '@ig-harness/db';
-import { InstagramApiError } from '@ig-harness/ig-sdk';
+import { InstagramApiError, InstagramTransportError } from '@ig-harness/ig-sdk';
 import { processMediaPosts, kickImmediate } from '../media-publish.js';
 import { gateFixture } from '../../test-utils/gate-fixture.js';
 async function fixture(type: 'feed_image' | 'carousel' | 'reel' | 'story' = 'feed_image') {
@@ -87,7 +87,7 @@ it('never retries an ambiguous publication', async () => { const f = await fixtu
     await processMediaPosts(f.db, f.client as any, 'a');
     await processMediaPosts(f.db, f.client as any, 'a');
     expect(f.client.publishMedia).toHaveBeenCalledOnce();
-    expect(await f.row()).toMatchObject({ status: 'failed', phase: 'uncertain' });
+    expect(await f.row()).toMatchObject({ status: 'processing', phase: 'publishing' });
 }
 finally {
     f.sqlite.close();
@@ -155,5 +155,163 @@ it('keeps the cover for immediate publication and never retries an unknown creat
     expect(f.client.createMediaContainer).toHaveBeenCalledWith(expect.objectContaining({ coverUrl }));
     expect(f.client.publishMedia).not.toHaveBeenCalled();
     expect((await f.row())?.phase).toBe('uncertain');
+  } finally { f.sqlite.close(); }
+});
+
+const publishWindowPassed = (f: { sqlite: { prepare(sql: string): { run(...args: unknown[]): unknown } } }) => f.sqlite.prepare('UPDATE media_posts SET phase_started_at=?').run(new Date(Date.now() - 16 * 60000).toISOString());
+it.each([
+  ['a timeout', new InstagramTransportError(true)],
+  ['a dropped connection', new InstagramTransportError(false)],
+  ['a 5xx answer', new InstagramApiError('upstream', 502)],
+])('re-reads the same container after %s on publish and records it as published', async (_name, failure) => {
+  const f = await fixture('reel');
+  try {
+    f.client.publishMedia.mockRejectedValue(failure);
+    await processMediaPosts(f.db, f.client as any, 'a');
+    expect(await f.row()).toMatchObject({ status: 'processing', phase: 'publishing', creation_id: 'container-1' });
+    expect((await f.row())?.error).toContain('確認中');
+    f.client.getContainerStatus.mockResolvedValue({ status_code: 'PUBLISHED' });
+    await processMediaPosts(f.db, f.client as any, 'a');
+    expect(await f.row()).toMatchObject({ status: 'published', phase: 'published', published_media_id: null });
+    expect(f.client.getContainerStatus).toHaveBeenLastCalledWith('container-1');
+    await processMediaPosts(f.db, f.client as any, 'a');
+    expect(f.client.publishMedia).toHaveBeenCalledOnce();
+    expect(f.client.createMediaContainer).toHaveBeenCalledOnce();
+  } finally { f.sqlite.close(); }
+});
+it('records a timed-out publish as published in the same run when the container already says so', async () => {
+  const f = await fixture();
+  try {
+    f.client.publishMedia.mockRejectedValue(new InstagramTransportError(true));
+    f.client.getContainerStatus.mockResolvedValueOnce({ status_code: 'FINISHED' }).mockResolvedValue({ status_code: 'PUBLISHED' });
+    await processMediaPosts(f.db, f.client as any, 'a');
+    expect(await f.row()).toMatchObject({ status: 'published', phase: 'published' });
+    expect(f.client.publishMedia).toHaveBeenCalledOnce();
+  } finally { f.sqlite.close(); }
+});
+it('fails a timed-out publish as unconfirmed only after the confirmation window, without publishing again', async () => {
+  const f = await fixture('reel');
+  try {
+    f.client.publishMedia.mockRejectedValue(new InstagramTransportError(true));
+    await processMediaPosts(f.db, f.client as any, 'a');
+    await processMediaPosts(f.db, f.client as any, 'a');
+    expect(await f.row()).toMatchObject({ status: 'processing', phase: 'publishing' });
+    publishWindowPassed(f);
+    await processMediaPosts(f.db, f.client as any, 'a');
+    expect(await f.row()).toMatchObject({ status: 'failed', phase: 'uncertain', error: 'publication_unconfirmed: inspect Instagram before creating another post' });
+    await processMediaPosts(f.db, f.client as any, 'a');
+    expect(f.client.publishMedia).toHaveBeenCalledOnce();
+  } finally { f.sqlite.close(); }
+});
+it('still records a late PUBLISHED container when the window has passed', async () => {
+  const f = await fixture('reel');
+  try {
+    f.client.publishMedia.mockRejectedValue(new InstagramTransportError(true));
+    await processMediaPosts(f.db, f.client as any, 'a');
+    publishWindowPassed(f);
+    f.client.getContainerStatus.mockResolvedValue({ status_code: 'PUBLISHED' });
+    await processMediaPosts(f.db, f.client as any, 'a');
+    expect((await f.row())?.status).toBe('published');
+    expect(f.client.publishMedia).toHaveBeenCalledOnce();
+  } finally { f.sqlite.close(); }
+});
+it('keeps waiting through failed status reads, then fails as unconfirmed rather than as a read error', async () => {
+  const f = await fixture();
+  try {
+    f.client.publishMedia.mockRejectedValue(new InstagramTransportError(true));
+    await processMediaPosts(f.db, f.client as any, 'a');
+    f.client.getContainerStatus.mockRejectedValue(new Error('offline'));
+    for (let i = 0; i < 4; i++) await processMediaPosts(f.db, f.client as any, 'a');
+    expect(await f.row()).toMatchObject({ status: 'processing', phase: 'publishing' });
+    publishWindowPassed(f);
+    await processMediaPosts(f.db, f.client as any, 'a');
+    expect(await f.row()).toMatchObject({ status: 'failed', phase: 'uncertain' });
+    expect((await f.row())?.error).toContain('publication_unconfirmed');
+    expect(f.client.publishMedia).toHaveBeenCalledOnce();
+  } finally { f.sqlite.close(); }
+});
+it('confirms a timed-out carousel publish from its parent container without publishing twice', async () => {
+  const f = await fixture('carousel');
+  try {
+    f.client.publishMedia.mockRejectedValue(new InstagramTransportError(true));
+    for (let i = 0; i < 4; i++) await processMediaPosts(f.db, f.client as any, 'a');
+    expect(await f.row()).toMatchObject({ status: 'processing', phase: 'publishing', creation_id: 'container-3' });
+    f.client.getContainerStatus.mockResolvedValue({ status_code: 'PUBLISHED' });
+    await processMediaPosts(f.db, f.client as any, 'a');
+    expect((await f.row())?.status).toBe('published');
+    expect(f.client.getContainerStatus).toHaveBeenLastCalledWith('container-3');
+    expect(f.client.publishMedia).toHaveBeenCalledOnce();
+    expect(f.client.createMediaContainer).toHaveBeenCalledTimes(3);
+  } finally { f.sqlite.close(); }
+});
+it('fails an unconfirmed carousel publish after the window without publishing twice', async () => {
+  const f = await fixture('carousel');
+  try {
+    f.client.publishMedia.mockRejectedValue(new InstagramTransportError(true));
+    for (let i = 0; i < 4; i++) await processMediaPosts(f.db, f.client as any, 'a');
+    publishWindowPassed(f);
+    await processMediaPosts(f.db, f.client as any, 'a');
+    await processMediaPosts(f.db, f.client as any, 'a');
+    expect(await f.row()).toMatchObject({ status: 'failed', phase: 'uncertain' });
+    expect(f.client.publishMedia).toHaveBeenCalledOnce();
+  } finally { f.sqlite.close(); }
+});
+it('fails a publish that Instagram clearly refused right away', async () => {
+  const f = await fixture();
+  try {
+    f.client.publishMedia.mockRejectedValue(new InstagramApiError('bad', 400, 9007));
+    await processMediaPosts(f.db, f.client as any, 'a');
+    await processMediaPosts(f.db, f.client as any, 'a');
+    expect(await f.row()).toMatchObject({ status: 'failed', phase: 'rejected' });
+    expect(f.client.publishMedia).toHaveBeenCalledOnce();
+  } finally { f.sqlite.close(); }
+});
+const trialRefusal = 'The instagram account does not meet the trial reel follower requirement to create trial reels';
+it('explains a refused trial reel and keeps what Instagram answered', async () => {
+  const f = await fixture('reel');
+  try {
+    f.sqlite.prepare('UPDATE media_posts SET media=?').run(JSON.stringify([{ url: 'https://example.com/v.mp4', type: 'video', trialGraduation: 'MANUAL' }]));
+    f.client.createMediaContainer.mockRejectedValue(new InstagramApiError('denied', 400, 10, 2207099, undefined, trialRefusal));
+    await processMediaPosts(f.db, f.client as any, 'a');
+    const row = await f.row();
+    expect(row).toMatchObject({ status: 'failed', phase: 'rejected' });
+    expect(row?.error).toContain('トライアルリールがまだ使えない可能性があります');
+    expect(row?.error).toContain('普通のリールなら投稿できる場合があります');
+    expect(row?.error).toContain(`[Instagram: HTTP 400, code 10, subcode 2207099, "${trialRefusal}"]`);
+    expect(row?.error).not.toContain('instagram_business_content_publish');
+    expect(f.client.publishMedia).not.toHaveBeenCalled();
+  } finally { f.sqlite.close(); }
+});
+it('does not blame trial eligibility for an expired token or an unrelated refusal of a trial reel', async () => {
+  for (const [error, text] of [[new InstagramApiError('expired', 400, 190), '再接続'], [new InstagramApiError('bad', 400, 100, undefined, undefined, 'Invalid parameter'), 'Instagram API 400 (code 100)']] as const) {
+    const f = await fixture('reel');
+    try {
+      f.sqlite.prepare('UPDATE media_posts SET media=?').run(JSON.stringify([{ url: 'https://example.com/v.mp4', type: 'video', trialGraduation: 'SS_PERFORMANCE' }]));
+      f.client.createMediaContainer.mockRejectedValue(error);
+      await processMediaPosts(f.db, f.client as any, 'a');
+      expect((await f.row())?.error).toContain(text);
+      expect((await f.row())?.error).toContain('[Instagram: HTTP 400');
+      expect((await f.row())?.error).not.toContain('トライアルリール');
+    } finally { f.sqlite.close(); }
+  }
+});
+it('keeps the permission text for a trial reel when Instagram does not name trial eligibility', async () => {
+  const f = await fixture('reel');
+  try {
+    f.sqlite.prepare('UPDATE media_posts SET media=?').run(JSON.stringify([{ url: 'https://example.com/v.mp4', type: 'video', trialGraduation: 'MANUAL' }]));
+    f.client.createMediaContainer.mockRejectedValue(new InstagramApiError('denied', 403, 200, undefined, undefined, 'Requires instagram_business_content_publish permission'));
+    await processMediaPosts(f.db, f.client as any, 'a');
+    const error = (await f.row())?.error;
+    expect(error).toContain('権限エラー: instagram_business_content_publish とアクセスレベルを確認してください。');
+    expect(error).toContain('満たしていない可能性もあります');
+    expect(error).toContain('[Instagram: HTTP 403, code 200, "Requires instagram_business_content_publish permission"]');
+  } finally { f.sqlite.close(); }
+});
+it('keeps the usual permission text for an ordinary reel', async () => {
+  const f = await fixture('reel');
+  try {
+    f.client.createMediaContainer.mockRejectedValue(new InstagramApiError('denied', 403, 10, undefined, undefined, trialRefusal));
+    await processMediaPosts(f.db, f.client as any, 'a');
+    expect((await f.row())?.error).toBe('権限エラー: instagram_business_content_publish とアクセスレベルを確認してください。');
   } finally { f.sqlite.close(); }
 });
