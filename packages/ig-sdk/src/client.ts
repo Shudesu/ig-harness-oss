@@ -64,13 +64,14 @@ export class InstagramClient {
   private pageId?: string;
   private timeoutMs: number;
   private maxReadRetries: number;
+  private retryTimeouts: boolean;
   private onResponse?: (observation: GraphObservation) => Promise<void> | void;
   private appSecret?: string;
   private beforeRequest?: () => Promise<void> | void;
 
   private transformMessage?: (recipientId: string, message: unknown, recipient: { id?: string; comment_id?: string }) => Promise<unknown>;
 
-  constructor(opts: { connectionType?: IgConnectionType; pageId?: string | null; transformMessage?: (recipientId: string, message: unknown, recipient: { id?: string; comment_id?: string }) => Promise<unknown>; accessToken: string; igUserId: string; apiVersion?: string; timeoutMs?: number; maxReadRetries?: number; appSecret?: string; beforeRequest?: () => Promise<void> | void; onResponse?: (observation: GraphObservation) => Promise<void> | void }) {
+  constructor(opts: { connectionType?: IgConnectionType; pageId?: string | null; transformMessage?: (recipientId: string, message: unknown, recipient: { id?: string; comment_id?: string }) => Promise<unknown>; accessToken: string; igUserId: string; apiVersion?: string; timeoutMs?: number; maxReadRetries?: number; retryTimeouts?: boolean; appSecret?: string; beforeRequest?: () => Promise<void> | void; onResponse?: (observation: GraphObservation) => Promise<void> | void }) {
     this.accessToken = opts.accessToken;
     this.transformMessage = opts.transformMessage;
     this.igUserId = opts.igUserId;
@@ -84,6 +85,7 @@ export class InstagramClient {
     this.baseUrl = `${graphHost(this.connectionType)}/${version}`;
     this.timeoutMs = opts.timeoutMs ?? 8000;
     this.maxReadRetries = opts.maxReadRetries ?? 2;
+    this.retryTimeouts = opts.retryTimeouts ?? true;
     if (!Number.isFinite(this.timeoutMs) || this.timeoutMs < 1 || this.timeoutMs > 30_000) throw new Error('Invalid request timeout');
     if (!Number.isInteger(this.maxReadRetries) || this.maxReadRetries < 0 || this.maxReadRetries > 3) throw new Error('Invalid retry count');
   }
@@ -130,6 +132,7 @@ export class InstagramClient {
       } finally { clearTimeout(timer); }
       const retryable = error instanceof InstagramTransportError || error.retryable;
       if (method !== 'GET' || !retryable || attempt >= this.maxReadRetries) throw error;
+      if (!this.retryTimeouts && error instanceof InstagramTransportError && error.timedOut) throw error;
       const waitMs = error instanceof InstagramApiError && error.retryAfterMs !== undefined ? Math.max(0, error.retryAfterMs) : 250 * 2 ** attempt;
       // Do not sleep through a long upstream backoff inside a Worker invocation.
       if (!Number.isFinite(waitMs) || waitMs > 2000) throw error;

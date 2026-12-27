@@ -26,7 +26,7 @@ export function webhookWarning(
 ): WebhookWarning {
   const subscribed = report?.webhook.state === 'ok'
   const accountLine = report
-    ? `アカウントの購読: ${subscribed ? '購読済み' : '未購読・不足あり'}`
+    ? `アカウントの購読: ${subscribed ? '購読済み' : report.webhook.state === 'unknown' ? '確認できず（再チェックしてください）' : '未購読・不足あり'}`
     : 'アカウントの購読: 未確認（「再チェック」を押してください）'
   const noEvents = !lastWebhookEventAt
   if (appWebhook?.status === 'fail' && appWebhook.missingFields.length > 0) {

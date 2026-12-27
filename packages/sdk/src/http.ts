@@ -25,8 +25,9 @@ export class HttpClient {
     return this.request<T>('GET', path)
   }
 
-  async post<T = unknown>(path: string, body?: unknown): Promise<T> {
-    return this.request<T>('POST', path, body)
+  /** minTimeoutMs raises (never lowers) the deadline for slow endpoints. */
+  async post<T = unknown>(path: string, body?: unknown, options: { minTimeoutMs?: number } = {}): Promise<T> {
+    return this.request<T>('POST', path, body, options.minTimeoutMs)
   }
 
   async put<T = unknown>(path: string, body?: unknown): Promise<T> {
@@ -41,7 +42,7 @@ export class HttpClient {
     return this.request<T>('DELETE', path)
   }
 
-  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  private async request<T>(method: string, path: string, body?: unknown, minTimeoutMs = 0): Promise<T> {
     const scopedPath = this.accountId
       ? `${path}${path.includes('?') ? '&' : '?'}account_id=${encodeURIComponent(this.accountId)}`
       : path
@@ -54,7 +55,7 @@ export class HttpClient {
     const options: RequestInit = {
       method,
       headers,
-      signal: AbortSignal.timeout(this.timeout),
+      signal: AbortSignal.timeout(Math.max(this.timeout, minTimeoutMs)),
     }
 
     if (body !== undefined) {
