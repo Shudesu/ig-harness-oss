@@ -63,6 +63,7 @@ export class InstagramClient {
   readonly connectionType: IgConnectionType;
   private pageId?: string;
   private timeoutMs: number;
+  private publishTimeoutMs: number;
   private maxReadRetries: number;
   private onResponse?: (observation: GraphObservation) => Promise<void> | void;
   private appSecret?: string;
@@ -70,7 +71,7 @@ export class InstagramClient {
 
   private transformMessage?: (recipientId: string, message: unknown, recipient: { id?: string; comment_id?: string }) => Promise<unknown>;
 
-  constructor(opts: { connectionType?: IgConnectionType; pageId?: string | null; transformMessage?: (recipientId: string, message: unknown, recipient: { id?: string; comment_id?: string }) => Promise<unknown>; accessToken: string; igUserId: string; apiVersion?: string; timeoutMs?: number; maxReadRetries?: number; appSecret?: string; beforeRequest?: () => Promise<void> | void; onResponse?: (observation: GraphObservation) => Promise<void> | void }) {
+  constructor(opts: { connectionType?: IgConnectionType; pageId?: string | null; transformMessage?: (recipientId: string, message: unknown, recipient: { id?: string; comment_id?: string }) => Promise<unknown>; accessToken: string; igUserId: string; apiVersion?: string; timeoutMs?: number; publishTimeoutMs?: number; maxReadRetries?: number; appSecret?: string; beforeRequest?: () => Promise<void> | void; onResponse?: (observation: GraphObservation) => Promise<void> | void }) {
     this.accessToken = opts.accessToken;
     this.transformMessage = opts.transformMessage;
     this.igUserId = opts.igUserId;
@@ -84,7 +85,10 @@ export class InstagramClient {
     this.baseUrl = `${graphHost(this.connectionType)}/${version}`;
     this.timeoutMs = opts.timeoutMs ?? 8000;
     this.maxReadRetries = opts.maxReadRetries ?? 2;
-    if (!Number.isFinite(this.timeoutMs) || this.timeoutMs < 1 || this.timeoutMs > 30_000) throw new Error('Invalid request timeout');
+    // media_publish answers more slowly than other calls (reels were seen to take well over 8 seconds),
+    // and a cut-off publish leaves the outcome unknown. An explicit timeoutMs still applies to it.
+    this.publishTimeoutMs = opts.publishTimeoutMs ?? opts.timeoutMs ?? 25_000;
+    if (![this.timeoutMs, this.publishTimeoutMs].every((ms) => Number.isFinite(ms) && ms >= 1 && ms <= 30_000)) throw new Error('Invalid request timeout');
     if (!Number.isInteger(this.maxReadRetries) || this.maxReadRetries < 0 || this.maxReadRetries > 3) throw new Error('Invalid retry count');
   }
 
@@ -92,6 +96,7 @@ export class InstagramClient {
     method: string,
     path: string,
     body?: unknown,
+    timeoutMs = this.timeoutMs,
   ): Promise<T> {
     await this.beforeRequest?.();
     if (method === 'POST' && path.endsWith('/messages') && this.transformMessage && body && typeof body === 'object') {
@@ -107,7 +112,7 @@ export class InstagramClient {
     const observe = async (value: GraphObservation) => { try { await this.onResponse?.(value); } catch { /* observability must not turn a successful send into an error */ } };
     for (let attempt = 0; ; attempt++) {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
       let error: InstagramApiError | InstagramTransportError;
       try {
         const res = await fetch(requestUrl, {
@@ -626,7 +631,7 @@ export class InstagramClient {
   /** Publish a FINISHED container (step 2 of Content Publishing). */
   async publishMedia(creationId: string): Promise<{ id: string }> {
     const qs = new URLSearchParams({ creation_id: creationId });
-    const result=await this.request<{id:string}>('POST', `/${this.igUserId}/media_publish?${qs.toString()}`);
+    const result=await this.request<{id:string}>('POST', `/${this.igUserId}/media_publish?${qs.toString()}`, undefined, this.publishTimeoutMs);
     if (typeof result?.id!=='string' || !result.id) throw new InstagramTransportError(false);
     return result;
   }

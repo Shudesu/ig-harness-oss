@@ -70,3 +70,23 @@ it('reads the real follower count from the IG user node', async () => {
   fetch.mockResolvedValue(new Response('{}'));
   await expect(client.getMyFollowerCount()).resolves.toBeNull();
 });
+
+it('gives media_publish a longer wait than other calls, and never sends it twice', async () => {
+  vi.useFakeTimers();
+  try {
+    const fetch = vi.fn((_url, init) => new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => reject(new Error('aborted')))));
+    vi.stubGlobal('fetch', fetch);
+    const client = new InstagramClient({ accessToken: 'test', igUserId: '123', maxReadRetries: 0 });
+    const settled = vi.fn();
+    const publish = client.publishMedia('container-1').catch((error) => { settled(); return error; });
+    await vi.advanceTimersByTimeAsync(24_000);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await publish).toMatchObject({ timedOut: true });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const read = client.getContainerStatus('container-1').catch((error) => error);
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(await read).toMatchObject({ timedOut: true });
+    expect(() => new InstagramClient({ accessToken: 'test', igUserId: '123', publishTimeoutMs: 30_001 })).toThrow('Invalid request timeout');
+  } finally { vi.useRealTimers(); }
+});
