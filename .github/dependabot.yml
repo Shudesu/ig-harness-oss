@@ -5,6 +5,17 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # 大きな版上げはコードの対応が要るため、自動PRにしない（手動で上げる）
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    groups:
+      # wrangler と vite-plugin は版を揃えないとビルドが通らないため、1つのPRにまとめる
+      cloudflare-tools:
+        patterns:
+          - "wrangler"
+          - "@cloudflare/vite-plugin"
+          - "@cloudflare/workers-types"
   - package-ecosystem: github-actions
     directory: /
     schedule:
