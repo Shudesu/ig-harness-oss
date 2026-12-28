@@ -17,6 +17,20 @@ describe('accountActionProblem（接続操作の失敗文言）', () => {
       expect(msg).not.toContain('Metaアプリ');
     }
   });
+  it('回数制限のときは待つよう案内し、設定変更へ誘導しない', () => {
+    for (const code of [4, 17, 32, 429, 613, 80002]) {
+      const msg = accountActionProblem(`Webhook subscription failed (code ${code}).`);
+      expect(msg).toContain('待って');
+      expect(msg).toContain(String(code));
+      expect(msg).not.toContain('Metaアプリ');
+    }
+  });
+  it('一部だけ設定できていないときは、足りない項目を残し、トークンの入れ直しを勧めない', () => {
+    const msg = accountActionProblem('API error 400: Webhook subscription is incomplete: comments,messages');
+    expect(msg).toContain('comments,messages');
+    expect(msg).toContain('接続状態');
+    expect(msg).not.toContain('トークン');
+  });
   it('停止中・デフォルト停止・見つからない・接続不可を日本語にする', () => {
     expect(accountActionProblem('account is inactive')).toContain('「有効化」');
     expect(accountActionProblem('account is deactivated')).toContain('「有効化」');
