@@ -10,6 +10,8 @@ export interface MediaPostMediaItem {
   coverUrl?: string;
   /** Reel only: frame position in milliseconds. Choose this OR coverUrl. */
   thumbOffset?: number;
+  /** Reel only: publish as a trial reel (non-followers first) with this graduation strategy. */
+  trialGraduation?: 'MANUAL' | 'SS_PERFORMANCE';
 }
 
 export interface MediaPost {

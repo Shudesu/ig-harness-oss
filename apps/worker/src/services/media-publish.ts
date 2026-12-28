@@ -2,6 +2,11 @@ import { getDueMediaPosts, getProcessingMediaPosts, getMediaPostById, updateMedi
 import { InstagramApiError, type InstagramClient } from '@ig-harness/ig-sdk';
 const MAX_ATTEMPTS = 3;
 const DEFAULT_QUOTA_TOTAL = 50; // Fallback only; prefer Meta's returned quota_total.
+// How long a publish request with an unknown outcome is re-checked before a person has to look.
+// The cron runs every 5 minutes, so 15 minutes gives three read-only checks instead of one.
+const PUBLISH_CONFIRM_WINDOW_MS = 15 * 60000;
+const PUBLISH_PENDING = '公開の結果を確認中です。Instagramから応答が届かなかったため、自動で確認します。同じ投稿を作り直さないでください。';
+const PUBLISH_UNCONFIRMED = 'publication_unconfirmed: inspect Instagram before creating another post';
 export async function processMediaPosts(db: D1Database, client: InstagramClient, accountId: string, now = jstNow()): Promise<void> {
     for (const post of await getDueMediaPosts(db, accountId, now))
         await startPost(db, client, post);
@@ -43,7 +48,7 @@ async function startPost(db: D1Database, client: InstagramClient, post: MediaPos
         const item = media[0]!;
         const created = await client.createMediaContainer({
             imageUrl: item.type === 'image' ? item.url : undefined, videoUrl: item.type === 'video' ? item.url : undefined,
-            ...(post.post_type === 'reel' ? { mediaType: 'REELS' as const, coverUrl: item.coverUrl, thumbOffset: item.thumbOffset } : post.post_type === 'story' ? { mediaType: 'STORIES' as const } : {}),
+            ...(post.post_type === 'reel' ? { mediaType: 'REELS' as const, coverUrl: item.coverUrl, thumbOffset: item.thumbOffset, trialGraduation: item.trialGraduation } : post.post_type === 'story' ? { mediaType: 'STORIES' as const } : {}),
             ...(post.post_type === 'story' ? {} : { caption: post.caption ?? undefined }),
         });
         await updateMediaPost(db, post.id, { status: 'processing', phase: 'polling', creation_id: created.id, error: null });
@@ -51,7 +56,7 @@ async function startPost(db: D1Database, client: InstagramClient, post: MediaPos
     }
     catch (error) {
         if (claimed)
-            await mutationFailure(db, post, error, 'creation_unconfirmed');
+            await mutationFailure(db, post, error, 'creation_unconfirmed', isTrialReel(post));
         else
             await recordReadFailure(db, post, error);
         return false;
@@ -85,6 +90,7 @@ async function prepareChildren(db: D1Database, client: InstagramClient, post: Me
 }
 async function advancePost(db: D1Database, client: InstagramClient, post: MediaPost): Promise<void> {
     const phase = post.phase ?? 'pending';
+    let publishSent = phase === 'publishing';
     if (['creating', 'creating_child', 'creating_parent'].includes(phase)) {
         if (post.phase_started_at && Date.parse(post.phase_started_at) < Date.now() - 5 * 60000)
             await updateMediaPost(db, post.id, { status: 'failed', phase: 'uncertain', error: 'container_creation_unconfirmed: inspect the existing container before retrying' });
@@ -129,12 +135,15 @@ async function advancePost(db: D1Database, client: InstagramClient, post: MediaP
         }
         const status = await client.getContainerStatus(post.creation_id);
         if (status.status_code === 'PUBLISHED') {
-            await updateMediaPost(db, post.id, { status: 'published', phase: 'published', error: 'recovered: container already PUBLISHED; media id unrecorded' });
+            await markRecovered(db, post);
             return;
         }
         if (phase === 'publishing') {
-            if (post.phase_started_at && Date.parse(post.phase_started_at) < Date.now() - 5 * 60000)
-                await updateMediaPost(db, post.id, { status: 'failed', phase: 'uncertain', error: 'publication_unconfirmed: inspect Instagram before retrying' });
+            // The publish request was already sent once. Never send it again: only read, then give up.
+            if (status.status_code === 'ERROR' || status.status_code === 'EXPIRED')
+                await updateMediaPost(db, post.id, { status: 'failed', phase: 'uncertain', error: `container ${status.status_code} after the publish request; inspect Instagram before creating another post` });
+            else
+                await failIfPublishWindowPassed(db, post);
             return;
         }
         if (status.status_code === 'ERROR' || status.status_code === 'EXPIRED') {
@@ -143,21 +152,65 @@ async function advancePost(db: D1Database, client: InstagramClient, post: MediaP
         }
         if (status.status_code !== 'FINISHED' || !await claimPhase(db, post.id, phase, 'publishing'))
             return;
+        publishSent = true;
         try {
             const result = await client.publishMedia(post.creation_id);
             await updateMediaPost(db, post.id, { status: 'published', phase: 'published', published_media_id: result.id, error: null });
         }
         catch (error) {
-            await mutationFailure(db, post, error, 'publication_unconfirmed');
+            if (error instanceof InstagramApiError && error.status < 500) {
+                await mutationFailure(db, post, error, 'publication_unconfirmed');
+                return;
+            }
+            // Timeout, 5xx or a dropped connection: Instagram may still publish. Keep the row in
+            // processing/publishing so later ticks read the same container instead of failing now.
+            await updateMediaPost(db, post.id, { attempt_count: post.attempt_count + 1, error: PUBLISH_PENDING });
+            try {
+                if ((await client.getContainerStatus(post.creation_id)).status_code === 'PUBLISHED')
+                    await markRecovered(db, post);
+            }
+            catch { /* the next tick reads it again */ }
         }
     }
     catch (error) {
-        await recordReadFailure(db, post, error);
+        if (publishSent)
+            await failIfPublishWindowPassed(db, post);
+        else
+            await recordReadFailure(db, post, error);
     }
 }
-async function mutationFailure(db: D1Database, post: MediaPost, error: unknown, reason: string): Promise<void> {
+async function markRecovered(db: D1Database, post: MediaPost): Promise<void> {
+    // The container node has no field for the published media id, so it stays unrecorded.
+    await updateMediaPost(db, post.id, { status: 'published', phase: 'published', error: 'recovered: container already PUBLISHED; media id unrecorded' });
+}
+async function failIfPublishWindowPassed(db: D1Database, post: MediaPost): Promise<void> {
+    const started = Date.parse(post.phase_started_at ?? '');
+    if (Number.isFinite(started) && started >= Date.now() - PUBLISH_CONFIRM_WINDOW_MS)
+        return;
+    await updateMediaPost(db, post.id, { status: 'failed', phase: 'uncertain', error: PUBLISH_UNCONFIRMED });
+}
+function isTrialReel(post: MediaPost): boolean {
+    try {
+        return post.post_type === 'reel' && Boolean((JSON.parse(post.media) as MediaPostMediaItem[])[0]?.trialGraduation);
+    }
+    catch {
+        return false;
+    }
+}
+async function mutationFailure(db: D1Database, post: MediaPost, error: unknown, reason: string, trialReel = false): Promise<void> {
     const definite = error instanceof InstagramApiError && error.status < 500;
-    await updateMediaPost(db, post.id, { status: 'failed', phase: definite ? 'rejected' : 'uncertain', attempt_count: post.attempt_count + 1, error: definite ? describeError(error) : `${reason}: inspect Instagram before creating another post` });
+    await updateMediaPost(db, post.id, { status: 'failed', phase: definite ? 'rejected' : 'uncertain', attempt_count: post.attempt_count + 1, error: definite ? (trialReel ? describeTrialRejection(error) : describeError(error)) : `${reason}: inspect Instagram before creating another post` });
+}
+/** A refused trial reel: say what Instagram answered, because the usual permission text hides the cause. */
+function describeTrialRejection(error: InstagramApiError): string {
+    const detail = [`HTTP ${error.status}`, error.code !== undefined ? `code ${error.code}` : '', error.subcode !== undefined ? `subcode ${error.subcode}` : '', error.metaMessage ? `"${error.metaMessage}"` : ''].filter(Boolean).join(', ');
+    // Only Instagram's own wording proves a trial-eligibility refusal. A bare code 10/200 can also be a
+    // missing publish permission, so that case keeps the permission text and adds the trial hint.
+    const text = error.tokenExpired ? describeError(error)
+        : /trial/i.test(error.metaMessage ?? '') ? 'このアカウントではトライアルリールがまだ使えない可能性があります（フォロワー数などInstagram側の条件）。普通のリールなら投稿できる場合があります。'
+        : [10, 200].includes(error.code ?? -1) ? `${describeError(error)} トライアルリールの場合は、アカウントがInstagram側の条件（フォロワー数など）を満たしていない可能性もあります。普通のリールで投稿できるか確認してください。`
+        : describeError(error);
+    return `${text} [Instagram: ${detail}]`;
 }
 async function recordReadFailure(db: D1Database, post: MediaPost, error: unknown): Promise<void> {
     const attempts = post.attempt_count + 1;

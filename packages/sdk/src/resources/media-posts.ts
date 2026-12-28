@@ -12,9 +12,10 @@ export class MediaPostsResource {
 
   async create(input: CreateMediaPostInput): Promise<MediaPost> {
     const res = await this.http.post<ApiResponse<MediaPost>>('/api/media-posts', {
-      post_type: input.postType,
-      media: input.media.map(({ url, type, coverUrl, thumbOffset }) => ({
-        url, type, cover_url: coverUrl, thumb_offset: thumbOffset,
+      // A Worker without trial support rejects `trial_reel` instead of publishing a normal reel.
+      post_type: input.postType === 'reel' && input.media.some((item) => item.trialGraduation) ? 'trial_reel' : input.postType,
+      media: input.media.map(({ url, type, coverUrl, thumbOffset, trialGraduation }) => ({
+        url, type, cover_url: coverUrl, thumb_offset: thumbOffset, trial_graduation: trialGraduation,
       })),
       caption: input.caption,
       scheduled_at: input.scheduledAt,

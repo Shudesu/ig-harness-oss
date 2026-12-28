@@ -13,7 +13,7 @@ export const CLOUD_RESULT_MESSAGES: Record<string, string> = {
   not_configured: 'Instagram ログインはまだ準備中です（Meta アプリの審査前など）。下のトークン手入力で接続してください。',
 }
 
-export default function CloudLoginCard({ isOwner, onChanged }: { isOwner: boolean; onChanged: () => void | Promise<void> }) {
+export default function CloudLoginCard({ isOwner, onChanged, onAvailable }: { isOwner: boolean; onChanged: () => void | Promise<void>; onAvailable?: (available: boolean) => void }) {
   const [status, setStatus] = useState<CloudConnectStatus | null>(null)
   const [message, setMessage] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null)
   const [busy, setBusy] = useState(false)
@@ -36,6 +36,7 @@ export default function CloudLoginCard({ isOwner, onChanged }: { isOwner: boolea
       try {
         let st = await cloudConnectApi.status(`${here.origin}${here.pathname}`)
         setStatus(st)
+        onAvailable?.(!!st.available)
         if (!st.available) return
         // Returned as "connected", or opened with Cloud configured but nothing saved yet: pull once.
         if (owner && (returned === 'connected' || st.autoSync) && !(returned && returned !== 'connected')) {
@@ -53,7 +54,7 @@ export default function CloudLoginCard({ isOwner, onChanged }: { isOwner: boolea
       } catch { /* status is optional: manual entry below keeps working */ }
       finally { setBusy(false) }
     })()
-  }, [isOwner, onChanged])
+  }, [isOwner, onChanged, onAvailable])
 
   if (status && !status.available && status.blocked === 'appsecret_proof') {
     return <p className="mb-3 text-[11px] text-kumo-subtle">この環境は App Secret Proof 必須設定のため、「Instagramでログイン」は使えません。下のフォームからトークンを入力してください。</p>
@@ -63,9 +64,9 @@ export default function CloudLoginCard({ isOwner, onChanged }: { isOwner: boolea
   }
   const reconnect = status.state === 'reconnect_required'
   return (
-    <div className="mb-4 rounded-lg border border-kumo-line p-4">
+    <div id="ig-cloud-login" className="mb-4 rounded-lg border border-kumo-line p-4">
       <div className="text-sm font-semibold text-kumo-default">Instagram でログインして接続</div>
-      <p className="text-[11px] text-kumo-subtle mt-1">トークンの貼り付けは不要です。Instagram の画面で「許可」を押すだけで接続され、トークンは自動で更新されます。</p>
+      <p className="text-[11px] text-kumo-subtle mt-1">トークンの貼り付けは不要です。Instagram の画面で「許可」を押すだけです。</p>
       {reconnect && (
         <div className="mt-3 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 text-xs text-amber-800">
           Instagram との接続が切れています。もう一度「Instagramでログイン」から再接続してください。
@@ -85,7 +86,7 @@ export default function CloudLoginCard({ isOwner, onChanged }: { isOwner: boolea
         {busy && <span className="text-xs text-kumo-subtle">確認中...</span>}
         {status.state === 'connected' && status.account && <span className="text-xs text-green-700">接続中: {status.account.username ? `@${status.account.username}` : status.account.igUserId}</span>}
       </div>
-      <p className="text-[11px] text-kumo-subtle mt-3">うまくいかない場合は、下のフォームからトークンを手入力して接続できます。</p>
+      <p className="text-[11px] text-kumo-subtle mt-3">うまくいかないときだけ、下の「アカウントを追加」にトークンを貼ってください。</p>
     </div>
   )
 }
