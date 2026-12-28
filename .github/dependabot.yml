@@ -9,6 +9,13 @@ updates:
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+    groups:
+      # wrangler と vite-plugin は版を揃えないとビルドが通らないため、1つのPRにまとめる
+      cloudflare-tools:
+        patterns:
+          - "wrangler"
+          - "@cloudflare/vite-plugin"
+          - "@cloudflare/workers-types"
   - package-ecosystem: github-actions
     directory: /
     schedule:
