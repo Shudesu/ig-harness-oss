@@ -170,7 +170,7 @@ export default function IgAccountsSection() {
   }
 
   const [subscribingId, setSubscribingId] = useState<string | null>(null)
-  const [subscribeCooldown, setSubscribeCooldown] = useState<{ id: string } | null>(null)
+  const [subscribeCooldowns, setSubscribeCooldowns] = useState<Record<string, boolean>>({})
   const [notice, setNotice] = useState('')
 
   const handleCredSave = async (account: IgAccountSummary) => {
@@ -205,8 +205,8 @@ export default function IgAccountsSection() {
     } catch (err) {
       setError(err instanceof Error ? accountActionProblem(err.message) : 'Webhook購読に失敗しました')
       // 短い間に同じ操作を繰り返しても結果は変わらないので、少しだけ押せなくする
-      setSubscribeCooldown({ id: account.id })
-      window.setTimeout(() => setSubscribeCooldown(null), ACCOUNT_ACTION_COOLDOWN_MS)
+      setSubscribeCooldowns((prev) => ({ ...prev, [account.id]: true }))
+      window.setTimeout(() => setSubscribeCooldowns((prev) => ({ ...prev, [account.id]: false })), ACCOUNT_ACTION_COOLDOWN_MS)
     } finally {
       setSubscribingId(null)
     }
@@ -397,10 +397,10 @@ export default function IgAccountsSection() {
                             <button
                               type="button"
                               onClick={() => handleSubscribe(account)}
-                              disabled={subscribingId === account.id || subscribeCooldown?.id === account.id}
+                              disabled={subscribingId === account.id || subscribeCooldowns[account.id]}
                               className="px-2 py-1 text-xs text-kumo-subtle bg-kumo-base border border-kumo-line rounded hover:bg-kumo-canvas whitespace-nowrap disabled:opacity-50"
                             >
-                              {subscribingId === account.id ? '...' : subscribeCooldown?.id === account.id ? '少し待ってください' : 'Webhook購読'}
+                              {subscribingId === account.id ? '...' : subscribeCooldowns[account.id] ? '少し待ってください' : 'Webhook購読'}
                             </button>
                           )}
                           {/* デフォルトアカウントは停止不可（API でも 400） */}

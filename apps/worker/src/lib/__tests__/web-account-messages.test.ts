@@ -10,6 +10,13 @@ describe('accountActionProblem（接続操作の失敗文言）', () => {
   it('コードが違うときはMetaアプリのWebhook設定へ誘導する', () => {
     expect(accountActionProblem('Webhook subscription failed (code 100).')).toContain('Metaアプリ');
   });
+  it('権限不足のときは、権限を付けたトークンの作り直しへ誘導する', () => {
+    for (const code of [3, 10, 200, 230]) {
+      const msg = accountActionProblem(`Webhook subscription failed (code ${code}).`);
+      expect(msg).toContain('権限');
+      expect(msg).not.toContain('Metaアプリ');
+    }
+  });
   it('停止中・デフォルト停止・見つからない・接続不可を日本語にする', () => {
     expect(accountActionProblem('account is inactive')).toContain('「有効化」');
     expect(accountActionProblem('account is deactivated')).toContain('「有効化」');

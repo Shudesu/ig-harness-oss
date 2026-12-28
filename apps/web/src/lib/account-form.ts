@@ -51,6 +51,11 @@ export function accountActionProblem(message: string): string {
     if (code === '190' || code === '401' || code === '400') {
       return 'Webhook購読ができませんでした。トークンの期限切れが原因のことが多いです。同じボタンを繰り返さず、先に「トークン更新」で新しいトークンを保存してください。'
     }
+    // 権限不足（Graph の 3・10・200番台）は、Webhook設定を直しても解消しない
+    const n = Number(code)
+    if (n === 3 || n === 10 || (n >= 200 && n <= 299)) {
+      return 'Webhook購読ができませんでした。トークンに必要な権限がありません。同じボタンを繰り返さず、メッセージとコメントの権限を付けたトークンを作り直し、「トークン更新」で保存してください。'
+    }
     return 'Webhook購読ができませんでした。同じボタンを繰り返さず、Metaアプリの「Webhook」設定を開き、メッセージとコメントの購読が入っているか確認してください。'
   }
   if (/Webhook subscription is incomplete/i.test(m)) return 'Webhook購読が途中までしか設定できませんでした。「トークン更新」でトークンを保存し直してから、もう一度お試しください。'
