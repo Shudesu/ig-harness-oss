@@ -531,3 +531,38 @@ it('story: confirmed from its container only, never matched against the post lis
     expect(f.client.publishMedia).toHaveBeenCalledOnce();
   } finally { f.sqlite.close(); }
 });
+it('does not record a post id that another record took in the meantime', async () => {
+  const f = await fixture('reel');
+  try {
+    const twin = await createMediaPost(f.db, { accountId: 'a', postType: 'reel', media: [{ url: 'https://example.com/2.mp4', type: 'video' }], caption: 'Caption', scheduledAt: new Date(Date.now() + 3600_000).toISOString() });
+    f.client.publishMedia.mockRejectedValue(new InstagramTransportError(true));
+    await processMediaPosts(f.db, f.client as any, 'a');
+    // The other record gets the id after this run has read the list and the ownership rows.
+    f.client.listRecentMedia.mockImplementation(async () => [listed('media-1')]);
+    const all = f.db.prepare.bind(f.db);
+    vi.spyOn(f.db, 'prepare').mockImplementation((sql: string) => {
+      if (sql.startsWith("UPDATE media_posts SET status=?") && sql.includes('NOT EXISTS'))
+        f.sqlite.prepare("UPDATE media_posts SET status='published',phase='published',published_media_id='media-1' WHERE id=?").run(twin.id);
+      return all(sql);
+    });
+    await processMediaPosts(f.db, f.client as any, 'a');
+    expect(await f.row()).toMatchObject({ status: 'processing', phase: 'publishing', published_media_id: null });
+    expect(f.client.publishMedia).toHaveBeenCalledOnce();
+  } finally { f.sqlite.close(); }
+});
+it('does not call a match unique when the post list may continue on another page', async () => {
+  const f = await fixture('reel');
+  try {
+    f.client.publishMedia.mockRejectedValue(new InstagramTransportError(true));
+    await processMediaPosts(f.db, f.client as any, 'a');
+    const page = [listed('media-1'), ...Array.from({ length: 24 }, (_, i) => listed(`other-${i}`, { caption: `Other ${i}` }))];
+    f.client.listRecentMedia.mockResolvedValue(page);
+    await processMediaPosts(f.db, f.client as any, 'a');
+    expect(await f.row()).toMatchObject({ status: 'processing', phase: 'publishing', published_media_id: null });
+    // The same page reaching back before the request covers the whole window.
+    f.client.listRecentMedia.mockResolvedValue([...page.slice(0, 24), listed('old', { timestamp: '2020-01-01T00:00:00+0000' })]);
+    await processMediaPosts(f.db, f.client as any, 'a');
+    expect(await f.row()).toMatchObject({ status: 'published', published_media_id: 'media-1' });
+    expect(f.client.publishMedia).toHaveBeenCalledOnce();
+  } finally { f.sqlite.close(); }
+});

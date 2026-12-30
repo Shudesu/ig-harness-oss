@@ -193,11 +193,15 @@ function publishFailureReason(error: unknown): string {
         return error.kind;
     return 'unknown';
 }
-/** Writes only while the row is still waiting on its one publish request, so overlapping runs settle it once. */
+/**
+ * Writes only while the row is still waiting on its one publish request, so overlapping runs settle it once.
+ * A media id is taken in the same statement that checks no other record holds it.
+ */
 async function settlePublishing(db: D1Database, id: string, updates: { status?: 'published' | 'failed'; phase?: string; published_media_id?: string; attempt_count?: number; error: string }): Promise<boolean> {
     const fields = Object.entries(updates).filter(([, value]) => value !== undefined);
-    const result = await db.prepare(`UPDATE media_posts SET ${fields.map(([key]) => `${key}=?`).join(',')},updated_at=? WHERE id=? AND status='processing' AND phase='publishing'`)
-        .bind(...fields.map(([, value]) => value), jstNow(), id).run();
+    const unowned = updates.published_media_id === undefined ? '' : ' AND NOT EXISTS (SELECT 1 FROM media_posts other WHERE other.id<>media_posts.id AND other.account_id=media_posts.account_id AND other.published_media_id=?)';
+    const result = await db.prepare(`UPDATE media_posts SET ${fields.map(([key]) => `${key}=?`).join(',')},updated_at=? WHERE id=? AND status='processing' AND phase='publishing'${unowned}`)
+        .bind(...fields.map(([, value]) => value), jstNow(), id, ...(unowned ? [updates.published_media_id] : [])).run();
     return (result.meta.changes ?? 0) > 0;
 }
 /**
@@ -243,8 +247,13 @@ async function findPublishedMedia(db: D1Database, client: InstagramClient, post:
     if (post.post_type === 'story' || !Number.isFinite(started))
         return { media: null, candidates: 0 };
     const caption = normalizeCaption(post.caption);
-    let candidates = (await client.listRecentMedia(RECENT_MEDIA_LIMIT)).filter((media) => typeof media?.id === 'string' && media.id
-        && parseGraphTime(media.timestamp) >= started - MEDIA_CLOCK_SKEW_MS && sameKind(post, media) && normalizeCaption(media.caption) === caption);
+    const since = started - MEDIA_CLOCK_SKEW_MS;
+    const recent = await client.listRecentMedia(RECENT_MEDIA_LIMIT);
+    // A full page with nothing older than the request may continue on the next page: uniqueness is unknown.
+    if (recent.length >= RECENT_MEDIA_LIMIT && !recent.some((media) => parseGraphTime(media?.timestamp) < since))
+        return { media: null, candidates: 0 };
+    let candidates = recent.filter((media) => typeof media?.id === 'string' && media.id
+        && parseGraphTime(media.timestamp) >= since && sameKind(post, media) && normalizeCaption(media.caption) === caption);
     if (candidates.length) {
         const owned = await db.prepare(`SELECT published_media_id FROM media_posts WHERE account_id=? AND id<>? AND published_media_id IN (${candidates.map(() => '?').join(',')})`)
             .bind(post.account_id, post.id, ...candidates.map((media) => media.id)).all<{ published_media_id: string }>();
