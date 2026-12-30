@@ -12,6 +12,7 @@ import type {
   QuickReplyItem,
   UserProfile,
   MediaInfo,
+  RecentMedia,
   RichMessageBlock,
   CardBlock,
   RichMessageContext,
@@ -114,6 +115,7 @@ export class InstagramClient {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       let error: InstagramApiError | InstagramTransportError;
+      let unreadableBody = false;
       try {
         const res = await fetch(requestUrl, {
           method, headers, signal: controller.signal,
@@ -121,7 +123,7 @@ export class InstagramClient {
         });
         const usage = parseGraphUsage(res.headers);
         let value: unknown;
-        try { value=await res.json(); } catch (error) { if(res.ok) throw error; }
+        try { value=await res.json(); } catch (error) { if(res.ok) { unreadableBody = true; throw error; } }
         const graphError=value && typeof value==='object' ? (value as {error?:{code?:number;error_subcode?:number;message?:string;type?:string}}).error : undefined;
         if (res.ok && !graphError) { await observe({ status: res.status, usage }); return value as T; }
         const graph=graphError ?? {};
@@ -131,7 +133,7 @@ export class InstagramClient {
         error = new InstagramApiError(`Instagram API error ${res.status}${graph.code ? ` (code ${graph.code})` : ''}`, res.status, graph.code, graph.error_subcode, retryMs, safeMetaText(graph.message), safeMetaText(graph.type));
       } catch {
         // Never include a URL, token, or raw upstream response in the error.
-        error = new InstagramTransportError(controller.signal.aborted);
+        error = new InstagramTransportError(controller.signal.aborted, unreadableBody ? 'unreadable_body' : 'network');
       } finally { clearTimeout(timer); }
       const retryable = error instanceof InstagramTransportError || error.retryable;
       if (method !== 'GET' || !retryable || attempt >= this.maxReadRetries) throw error;
@@ -500,6 +502,16 @@ export class InstagramClient {
   }
 
   /**
+   * Newest own media with only the fields needed to recognise one post (no media URLs).
+   * Used to confirm a publish whose answer never arrived. Stories are not on this edge.
+   * `hasMore` says Instagram has older media beyond this page (a page can be shorter than `limit`).
+   */
+  async listRecentMedia(limit = 25): Promise<{ media: RecentMedia[]; hasMore: boolean }> {
+    const json = await this.request<{ data?: RecentMedia[]; paging?: { next?: string } }>('GET', `/${this.igUserId}/media?fields=id,caption,media_type,media_product_type,timestamp&limit=${limit}`);
+    return { media: json.data ?? [], hasMore: Boolean(json.paging?.next) };
+  }
+
+  /**
    * Send a multi-block rich message. Each block expands to one IG Messenger
    * API call. Blocks are bounded and dispatched sequentially without artificial
    * sleeps; larger sequences belong in a durable delivery queue.
@@ -632,7 +644,7 @@ export class InstagramClient {
   async publishMedia(creationId: string): Promise<{ id: string }> {
     const qs = new URLSearchParams({ creation_id: creationId });
     const result=await this.request<{id:string}>('POST', `/${this.igUserId}/media_publish?${qs.toString()}`, undefined, this.publishTimeoutMs);
-    if (typeof result?.id!=='string' || !result.id) throw new InstagramTransportError(false);
+    if (typeof result?.id!=='string' || !result.id) throw new InstagramTransportError(false, 'missing_id');
     return result;
   }
 

@@ -15,10 +15,21 @@ export class InstagramApiError extends Error {
   get retryable(): boolean { return this.rateLimited || this.status >= 500; }
 }
 
+/**
+ * Why a request ended without a usable answer. None of these says whether Meta acted on it.
+ * - timeout: no answer within the wait
+ * - network: the connection failed
+ * - unreadable_body: a success status whose body was not JSON
+ * - missing_id: a success status and JSON body, but without the id the call must return
+ */
+export type InstagramTransportFailure = 'timeout' | 'network' | 'unreadable_body' | 'missing_id';
+
 export class InstagramTransportError extends Error {
-  constructor(public readonly timedOut: boolean) {
+  readonly kind: InstagramTransportFailure;
+  constructor(public readonly timedOut: boolean, kind?: InstagramTransportFailure) {
     super(timedOut ? 'Instagram request timed out; delivery outcome may be unknown' : 'Instagram request failed; delivery outcome may be unknown');
     this.name = 'InstagramTransportError';
+    this.kind = timedOut ? 'timeout' : kind ?? 'network';
   }
 }
 
