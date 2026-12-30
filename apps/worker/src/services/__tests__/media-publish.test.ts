@@ -594,3 +594,17 @@ it('a post without a caption is confirmed only when its container says PUBLISHED
     expect(f.client.publishMedia).toHaveBeenCalledOnce();
   } finally { f.sqlite.close(); }
 });
+it('a same-caption record whose publish began after the post existed is not a possible owner', async () => {
+  const f = await fixture('reel');
+  try {
+    const twin = await createMediaPost(f.db, { accountId: 'a', postType: 'reel', media: [{ url: 'https://example.com/2.mp4', type: 'video' }], caption: 'Caption', scheduledAt: new Date(Date.now() + 3600_000).toISOString() });
+    f.client.publishMedia.mockRejectedValue(new InstagramTransportError(true));
+    await processMediaPosts(f.db, f.client as any, 'a');
+    f.client.getContainerStatus.mockResolvedValue({ status_code: 'PUBLISHED' });
+    f.client.listRecentMedia.mockResolvedValue({ media: [listed('media-1')], hasMore: false });
+    const later = (ms: number) => f.sqlite.prepare("UPDATE media_posts SET status='failed',phase='uncertain',phase_started_at=?,error='publication_unconfirmed: inspect Instagram before creating another post' WHERE id=?").run(new Date(Date.now() + ms).toISOString(), twin.id);
+    later(4 * 60000);
+    await processMediaPosts(f.db, f.client as any, 'a');
+    expect(await f.row()).toMatchObject({ status: 'published', published_media_id: 'media-1' });
+  } finally { f.sqlite.close(); }
+});

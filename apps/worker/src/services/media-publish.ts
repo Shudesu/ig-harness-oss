@@ -266,9 +266,11 @@ async function findPublishedMedia(db: D1Database, client: InstagramClient, post:
         return { media: null, candidates: candidates.length };
     // Another row with the same caption whose own publish has no recorded post could be the owner.
     // 'uncertain' also holds rows that failed before any publish request; those cannot own a post.
-    const rivals = await db.prepare("SELECT caption,phase,error FROM media_posts WHERE account_id=? AND id<>? AND post_type=? AND published_media_id IS NULL AND phase IN ('publishing','published','uncertain') AND phase_started_at>=?")
-        .bind(post.account_id, post.id, post.post_type, new Date(started - PUBLISH_CONFIRM_WINDOW_MS - MEDIA_TIME_ROUNDING_MS).toISOString()).all<{ caption: string | null; phase: string; error: string | null }>();
-    if (rivals.results.some((row) => normalizeCaption(row.caption) === caption && (row.phase !== 'uncertain' || /^publication_unconfirmed|after the publish request/.test(row.error ?? ''))))
+    // Nor can a row whose publish request was claimed after this post already existed.
+    const postedAt = parseGraphTime(candidates[0]!.timestamp);
+    const rivals = await db.prepare("SELECT caption,phase,error,phase_started_at FROM media_posts WHERE account_id=? AND id<>? AND post_type=? AND published_media_id IS NULL AND phase IN ('publishing','published','uncertain') AND phase_started_at>=?")
+        .bind(post.account_id, post.id, post.post_type, new Date(started - PUBLISH_CONFIRM_WINDOW_MS - MEDIA_TIME_ROUNDING_MS).toISOString()).all<{ caption: string | null; phase: string; error: string | null; phase_started_at: string }>();
+    if (rivals.results.some((row) => normalizeCaption(row.caption) === caption && !(Date.parse(row.phase_started_at) > postedAt + MEDIA_TIME_ROUNDING_MS) && (row.phase !== 'uncertain' || /^publication_unconfirmed|after the publish request/.test(row.error ?? ''))))
         return { media: null, candidates: 2 };
     return { media: candidates[0]!, candidates: 1 };
 }
