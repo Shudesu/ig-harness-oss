@@ -1,5 +1,5 @@
 import { getDueMediaPosts, getProcessingMediaPosts, getMediaPostById, updateMediaPost, type MediaPost, type MediaPostMediaItem, jstNow } from '@ig-harness/db';
-import { InstagramApiError, type InstagramClient } from '@ig-harness/ig-sdk';
+import { InstagramApiError, InstagramTransportError, type InstagramClient, type RecentMedia } from '@ig-harness/ig-sdk';
 const MAX_ATTEMPTS = 3;
 const DEFAULT_QUOTA_TOTAL = 50; // Fallback only; prefer Meta's returned quota_total.
 // How long a publish request with an unknown outcome is re-checked before a person has to look.
@@ -7,6 +7,9 @@ const DEFAULT_QUOTA_TOTAL = 50; // Fallback only; prefer Meta's returned quota_t
 const PUBLISH_CONFIRM_WINDOW_MS = 15 * 60000;
 const PUBLISH_PENDING = '公開の結果を確認中です。Instagramから応答が届かなかったため、自動で確認します。同じ投稿を作り直さないでください。';
 const PUBLISH_UNCONFIRMED = 'publication_unconfirmed: inspect Instagram before creating another post';
+// Instagram stamps a post with its publish time; allow for clock differences against our claim time.
+const MEDIA_CLOCK_SKEW_MS = 2 * 60000;
+const RECENT_MEDIA_LIMIT = 25;
 export async function processMediaPosts(db: D1Database, client: InstagramClient, accountId: string, now = jstNow()): Promise<void> {
     for (const post of await getDueMediaPosts(db, accountId, now))
         await startPost(db, client, post);
@@ -90,7 +93,8 @@ async function prepareChildren(db: D1Database, client: InstagramClient, post: Me
 }
 async function advancePost(db: D1Database, client: InstagramClient, post: MediaPost): Promise<void> {
     const phase = post.phase ?? 'pending';
-    let publishSent = phase === 'publishing';
+    // The row as it was when its publish request was claimed; set once that request may have left.
+    let sent: MediaPost | null = phase === 'publishing' ? post : null;
     if (['creating', 'creating_child', 'creating_parent'].includes(phase)) {
         if (post.phase_started_at && Date.parse(post.phase_started_at) < Date.now() - 5 * 60000)
             await updateMediaPost(db, post.id, { status: 'failed', phase: 'uncertain', error: 'container_creation_unconfirmed: inspect the existing container before retrying' });
@@ -133,26 +137,25 @@ async function advancePost(db: D1Database, client: InstagramClient, post: MediaP
             await updateMediaPost(db, post.id, { status: 'failed', error: 'processing post without creation_id' });
             return;
         }
-        const status = await client.getContainerStatus(post.creation_id);
-        if (status.status_code === 'PUBLISHED') {
-            await markRecovered(db, post);
-            return;
-        }
         if (phase === 'publishing') {
             // The publish request was already sent once. Never send it again: only read, then give up.
-            if (status.status_code === 'ERROR' || status.status_code === 'EXPIRED')
-                await updateMediaPost(db, post.id, { status: 'failed', phase: 'uncertain', error: `container ${status.status_code} after the publish request; inspect Instagram before creating another post` });
-            else
-                await failIfPublishWindowPassed(db, post);
+            await confirmSentPublish(db, client, post, storedReason(post), false);
+            return;
+        }
+        const status = await client.getContainerStatus(post.creation_id);
+        if (status.status_code === 'PUBLISHED') {
+            await updateMediaPost(db, post.id, { status: 'published', phase: 'published', error: 'recovered: container already PUBLISHED; media id unrecorded' });
             return;
         }
         if (status.status_code === 'ERROR' || status.status_code === 'EXPIRED') {
             await updateMediaPost(db, post.id, { status: 'failed', error: `container ${status.status_code}` });
             return;
         }
-        if (status.status_code !== 'FINISHED' || !await claimPhase(db, post.id, phase, 'publishing'))
+        if (status.status_code !== 'FINISHED')
             return;
-        publishSent = true;
+        sent = await claimPhase(db, post.id, phase, 'publishing');
+        if (!sent)
+            return;
         try {
             const result = await client.publishMedia(post.creation_id);
             await updateMediaPost(db, post.id, { status: 'published', phase: 'published', published_media_id: result.id, error: null });
@@ -162,32 +165,120 @@ async function advancePost(db: D1Database, client: InstagramClient, post: MediaP
                 await mutationFailure(db, post, error, 'publication_unconfirmed');
                 return;
             }
-            // Timeout, 5xx or a dropped connection: Instagram may still publish. Keep the row in
-            // processing/publishing so later ticks read the same container instead of failing now.
-            await updateMediaPost(db, post.id, { attempt_count: post.attempt_count + 1, error: PUBLISH_PENDING });
-            try {
-                if ((await client.getContainerStatus(post.creation_id)).status_code === 'PUBLISHED')
-                    await markRecovered(db, post);
-            }
-            catch { /* the next tick reads it again */ }
+            // Timeout, 5xx or an unreadable answer: Instagram may still publish. Keep the row in
+            // processing/publishing so later ticks read Instagram instead of failing now.
+            const reason = publishFailureReason(error);
+            console.warn(`[media-publish] publish outcome unknown post=${post.id} type=${post.post_type} reason=${reason}`);
+            await settlePublishing(db, post.id, { attempt_count: sent.attempt_count + 1, error: `${PUBLISH_PENDING} [reason: ${reason}]` });
+            // Same run: record it only when the post itself is found, so a later tick can still learn its id.
+            await confirmSentPublish(db, client, sent, reason, true);
         }
     }
     catch (error) {
-        if (publishSent)
-            await failIfPublishWindowPassed(db, post);
+        if (sent)
+            await failIfPublishWindowPassed(db, sent, storedReason(sent));
         else
             await recordReadFailure(db, post, error);
     }
 }
-async function markRecovered(db: D1Database, post: MediaPost): Promise<void> {
-    // The container node has no field for the published media id, so it stays unrecorded.
-    await updateMediaPost(db, post.id, { status: 'published', phase: 'published', error: 'recovered: container already PUBLISHED; media id unrecorded' });
+/** The short cause kept in the pending text. A row cut off mid-request (no text yet) reads as interrupted. */
+function storedReason(post: MediaPost): string {
+    return /\[reason: ([a-z0-9_]+)/.exec(post.error ?? '')?.[1] ?? 'interrupted';
 }
-async function failIfPublishWindowPassed(db: D1Database, post: MediaPost): Promise<void> {
+/** Short cause of a publish call that ended without a clear answer. Never Meta's text, a URL or a token. */
+function publishFailureReason(error: unknown): string {
+    if (error instanceof InstagramApiError)
+        return `http_${error.status}`;
+    if (error instanceof InstagramTransportError)
+        return error.kind;
+    return 'unknown';
+}
+/** Writes only while the row is still waiting on its one publish request, so overlapping runs settle it once. */
+async function settlePublishing(db: D1Database, id: string, updates: { status?: 'published' | 'failed'; phase?: string; published_media_id?: string; attempt_count?: number; error: string }): Promise<boolean> {
+    const fields = Object.entries(updates).filter(([, value]) => value !== undefined);
+    const result = await db.prepare(`UPDATE media_posts SET ${fields.map(([key]) => `${key}=?`).join(',')},updated_at=? WHERE id=? AND status='processing' AND phase='publishing'`)
+        .bind(...fields.map(([, value]) => value), jstNow(), id).run();
+    return (result.meta.changes ?? 0) > 0;
+}
+/**
+ * Read-only check of a publish request whose answer never arrived: the container's state, then the
+ * account's newest posts. Nothing here can publish. `requireMedia` settles only on a found post.
+ */
+async function confirmSentPublish(db: D1Database, client: InstagramClient, post: MediaPost, reason: string, requireMedia: boolean): Promise<void> {
+    let container = 'unread';
+    try {
+        container = (await client.getContainerStatus(post.creation_id!)).status_code;
+    }
+    catch { /* the post list below, or a later tick, can still answer */ }
+    if (container === 'ERROR' || container === 'EXPIRED') {
+        await settlePublishing(db, post.id, { status: 'failed', phase: 'uncertain', error: `container ${container} after the publish request; inspect Instagram before creating another post [reason: ${reason}]` });
+        return;
+    }
+    let found: MediaLookup = { media: null, candidates: 0 };
+    try {
+        found = await findPublishedMedia(db, client, post);
+    }
+    catch { /* unreadable list: decide from the container alone */ }
+    if (found.media) {
+        await settlePublishing(db, post.id, { status: 'published', phase: 'published', published_media_id: found.media.id, error: `recovered: publish answer missing [reason: ${reason}]; container=${container}; matched the post published_at=${new Date(parseGraphTime(found.media.timestamp)).toISOString()}` });
+        return;
+    }
+    if (requireMedia)
+        return;
+    if (container === 'PUBLISHED') {
+        // Published for certain, but which post it is stays open: never guess between look-alikes.
+        await settlePublishing(db, post.id, { status: 'published', phase: 'published', error: `recovered: publish answer missing [reason: ${reason}]; container=PUBLISHED; media id unrecorded (candidates=${found.candidates})` });
+        return;
+    }
+    await failIfPublishWindowPassed(db, post, found.candidates > 1 ? `${reason}; candidates=${found.candidates}` : reason);
+}
+type MediaLookup = { media: RecentMedia | null; candidates: number };
+/**
+ * The one post that can only be this row's: published after the request, same kind, same caption,
+ * and not owned or claimable by another row. Two or more candidates give no answer.
+ */
+async function findPublishedMedia(db: D1Database, client: InstagramClient, post: MediaPost): Promise<MediaLookup> {
+    const started = Date.parse(post.phase_started_at ?? '');
+    // Stories are not on the media edge and carry no caption to compare.
+    if (post.post_type === 'story' || !Number.isFinite(started))
+        return { media: null, candidates: 0 };
+    const caption = normalizeCaption(post.caption);
+    let candidates = (await client.listRecentMedia(RECENT_MEDIA_LIMIT)).filter((media) => typeof media?.id === 'string' && media.id
+        && parseGraphTime(media.timestamp) >= started - MEDIA_CLOCK_SKEW_MS && sameKind(post, media) && normalizeCaption(media.caption) === caption);
+    if (candidates.length) {
+        const owned = await db.prepare(`SELECT published_media_id FROM media_posts WHERE account_id=? AND id<>? AND published_media_id IN (${candidates.map(() => '?').join(',')})`)
+            .bind(post.account_id, post.id, ...candidates.map((media) => media.id)).all<{ published_media_id: string }>();
+        const taken = new Set(owned.results.map((row) => row.published_media_id));
+        candidates = candidates.filter((media) => !taken.has(media.id));
+    }
+    if (candidates.length !== 1)
+        return { media: null, candidates: candidates.length };
+    // Another row with the same caption whose own publish has no recorded post could be the owner.
+    const rivals = await db.prepare("SELECT caption FROM media_posts WHERE account_id=? AND id<>? AND post_type=? AND published_media_id IS NULL AND phase IN ('publishing','published','uncertain') AND phase_started_at>=?")
+        .bind(post.account_id, post.id, post.post_type, new Date(started - PUBLISH_CONFIRM_WINDOW_MS - MEDIA_CLOCK_SKEW_MS).toISOString()).all<{ caption: string | null }>();
+    if (rivals.results.some((row) => normalizeCaption(row.caption) === caption))
+        return { media: null, candidates: 2 };
+    return { media: candidates[0]!, candidates: 1 };
+}
+function sameKind(post: MediaPost, media: RecentMedia): boolean {
+    if (post.post_type === 'reel')
+        return media.media_product_type ? media.media_product_type === 'REELS' : media.media_type === 'VIDEO';
+    if (media.media_product_type && media.media_product_type !== 'FEED')
+        return false;
+    return media.media_type === (post.post_type === 'carousel' ? 'CAROUSEL_ALBUM' : 'IMAGE');
+}
+function normalizeCaption(caption: string | null | undefined): string {
+    return (caption ?? '').normalize('NFC').replace(/\r\n?/g, '\n').replace(/[ \t]+\n/g, '\n').trim();
+}
+/** Graph timestamps end in +0000, which not every parser accepts. NaN never matches. */
+function parseGraphTime(value: string | undefined): number {
+    return Date.parse((value ?? '').replace(/([+-]\d{2})(\d{2})$/, '$1:$2'));
+}
+async function failIfPublishWindowPassed(db: D1Database, post: MediaPost, reason: string): Promise<void> {
     const started = Date.parse(post.phase_started_at ?? '');
     if (Number.isFinite(started) && started >= Date.now() - PUBLISH_CONFIRM_WINDOW_MS)
         return;
-    await updateMediaPost(db, post.id, { status: 'failed', phase: 'uncertain', error: PUBLISH_UNCONFIRMED });
+    await settlePublishing(db, post.id, { status: 'failed', phase: 'uncertain', error: `${PUBLISH_UNCONFIRMED} [reason: ${reason}]` });
 }
 function isTrialReel(post: MediaPost): boolean {
     try {

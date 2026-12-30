@@ -90,3 +90,28 @@ it('gives media_publish a longer wait than other calls, and never sends it twice
     expect(() => new InstagramClient({ accessToken: 'test', igUserId: '123', publishTimeoutMs: 30_001 })).toThrow('Invalid request timeout');
   } finally { vi.useRealTimers(); }
 });
+
+it('says why a publish ended without a usable answer, without sending it twice', async () => {
+  const fetch = vi.fn();
+  vi.stubGlobal('fetch', fetch);
+  const client = new InstagramClient({ accessToken: 'test', igUserId: '123', maxReadRetries: 0 });
+  fetch.mockResolvedValueOnce(new Response('<html>gateway</html>', { status: 200 }));
+  await expect(client.publishMedia('c1')).rejects.toMatchObject({ name: 'InstagramTransportError', kind: 'unreadable_body', timedOut: false });
+  fetch.mockResolvedValueOnce(new Response('{}', { status: 200 }));
+  await expect(client.publishMedia('c1')).rejects.toMatchObject({ name: 'InstagramTransportError', kind: 'missing_id' });
+  fetch.mockRejectedValueOnce(new Error('socket hang up'));
+  await expect(client.publishMedia('c1')).rejects.toMatchObject({ name: 'InstagramTransportError', kind: 'network' });
+  fetch.mockResolvedValueOnce(new Response('<html>bad gateway</html>', { status: 502 }));
+  await expect(client.publishMedia('c1')).rejects.toMatchObject({ name: 'InstagramApiError', status: 502 });
+  expect(fetch).toHaveBeenCalledTimes(4);
+});
+
+it('lists recent media with only the fields needed to recognise a post', async () => {
+  const fetch = vi.fn(async () => new Response(JSON.stringify({ data: [{ id: 'm1', caption: 'c', media_type: 'VIDEO', media_product_type: 'REELS', timestamp: '2026-01-01T00:00:00+0000' }] })));
+  vi.stubGlobal('fetch', fetch);
+  const client = new InstagramClient({ accessToken: 'test', igUserId: '123' });
+  await expect(client.listRecentMedia()).resolves.toEqual([expect.objectContaining({ id: 'm1' })]);
+  const url = String((fetch.mock.calls[0] as unknown[])[0]);
+  expect(url).toContain('/123/media?fields=id,caption,media_type,media_product_type,timestamp&limit=25');
+  expect(url).not.toContain('media_url');
+});

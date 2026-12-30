@@ -443,7 +443,7 @@ export default function PostsPage() {
                       {post.publishedMediaId && ` / media_id: ${post.publishedMediaId}`}
                     </p>
                     {post.error && (
-                      <p style={{ fontSize: 12, color: '#B91C1C', marginTop: 4 }}>{post.error}</p>
+                      <p style={{ fontSize: 12, color: post.status === 'published' ? '#6B7280' : '#B91C1C', marginTop: 4 }}>{post.error}</p>
                     )}
                   </div>
                   {post.status === 'scheduled' && (

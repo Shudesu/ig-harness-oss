@@ -157,6 +157,8 @@ export interface MediaInfo {
   permalink: string;
 }
 
+export type RecentMedia = Pick<MediaInfo, 'id' | 'caption' | 'media_type' | 'media_product_type' | 'timestamp'>;
+
 // ── Rich Message Blocks ──
 // Reusable structured DM templates that expand to one-or-more IG Messenger
 // API calls at send time.

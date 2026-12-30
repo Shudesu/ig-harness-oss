@@ -1,3 +1,9 @@
+## Unreleased — 公開の応答が届かなかった投稿の記録
+
+- `media_publish` の応答が届かない・読めないとき、次の周期でコンテナの状態と最近の投稿（公開の要求より後・同じ種類・同じ本文）を読み、公開済みなら `published` と投稿ID（`publishedMediaId`）を記録する。公開時刻と原因は `error` の短い注記に残す（例: `[reason: timeout]`、`published_at=…`）。原因は `timeout` / `network` / `unreadable_body` / `missing_id` / `http_5xx` / `interrupted`。
+- 読み取りだけで確かめ、`media_publish` は二度と送らない。候補が2つ以上、または同じ本文の別の記録が持ち主になり得るときは投稿IDを決めない。15分たっても確かめられなければ従来どおり `publication_unconfirmed…` の失敗（末尾に原因が付く）。
+- ストーリーは投稿一覧に出ないため、コンテナの状態だけで確かめる（投稿IDは記録しない）。DB migration なし。
+
 ## 0.13.0（2026-12-26）— トライアルリール
 
 - リールを「トライアルリール」（まずフォロワー以外に表示）として公開できるようにした。`POST /api/media-posts` に `post_type: trial_reel` を指定し、`media[0].trial_graduation` に `MANUAL`（Instagramアプリで手動で全員へ）か `SS_PERFORMANCE`（伸びたら自動で全員へ）を指定する。SDK・MCP・管理画面にも対応。省略時は従来どおり通常のリール。DB migration なし。
