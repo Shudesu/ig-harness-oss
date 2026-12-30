@@ -250,9 +250,9 @@ async function findPublishedMedia(db: D1Database, client: InstagramClient, post:
         return { media: null, candidates: 0 };
     const caption = normalizeCaption(post.caption);
     const since = started - MEDIA_TIME_ROUNDING_MS;
-    const recent = await client.listRecentMedia(RECENT_MEDIA_LIMIT);
-    // A full page with nothing older than the request may continue on the next page: uniqueness is unknown.
-    if (recent.length >= RECENT_MEDIA_LIMIT && !recent.some((media) => parseGraphTime(media?.timestamp) < since))
+    const { media: recent, hasMore } = await client.listRecentMedia(RECENT_MEDIA_LIMIT);
+    // More pages and nothing here older than the request: later posts may continue there, so uniqueness is unknown.
+    if (hasMore && !recent.some((media) => parseGraphTime(media?.timestamp) < since))
         return { media: null, candidates: 0 };
     let candidates = recent.filter((media) => typeof media?.id === 'string' && media.id
         && parseGraphTime(media.timestamp) >= since && sameKind(post, media) && normalizeCaption(media.caption) === caption);

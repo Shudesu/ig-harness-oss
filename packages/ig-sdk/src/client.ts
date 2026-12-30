@@ -504,10 +504,11 @@ export class InstagramClient {
   /**
    * Newest own media with only the fields needed to recognise one post (no media URLs).
    * Used to confirm a publish whose answer never arrived. Stories are not on this edge.
+   * `hasMore` says Instagram has older media beyond this page (a page can be shorter than `limit`).
    */
-  async listRecentMedia(limit = 25): Promise<RecentMedia[]> {
-    const json = await this.request<{ data?: RecentMedia[] }>('GET', `/${this.igUserId}/media?fields=id,caption,media_type,media_product_type,timestamp&limit=${limit}`);
-    return json.data ?? [];
+  async listRecentMedia(limit = 25): Promise<{ media: RecentMedia[]; hasMore: boolean }> {
+    const json = await this.request<{ data?: RecentMedia[]; paging?: { next?: string } }>('GET', `/${this.igUserId}/media?fields=id,caption,media_type,media_product_type,timestamp&limit=${limit}`);
+    return { media: json.data ?? [], hasMore: Boolean(json.paging?.next) };
   }
 
   /**

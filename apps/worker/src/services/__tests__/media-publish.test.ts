@@ -8,7 +8,7 @@ async function fixture(type: 'feed_image' | 'carousel' | 'reel' | 'story' = 'fee
     const media = type === 'carousel' ? [{ url: 'https://example.com/1.jpg', type: 'image' as const }, { url: 'https://example.com/2.mp4', type: 'video' as const }] : [{ url: 'https://example.com/1.jpg', type: 'image' as const }];
     const post = await createMediaPost(f.db, { accountId: 'a', postType: type, media, caption: 'Caption', scheduledAt: new Date(Date.now() - 1000).toISOString() });
     let next = 0;
-    const client = { getPublishingLimit: vi.fn(async () => ({ quota_usage: 0, config: { quota_total: 100 } })), createMediaContainer: vi.fn(async (..._args: unknown[]) => ({ id: `container-${++next}` })), getContainerStatus: vi.fn(async (_id: string) => ({ status_code: 'FINISHED' })), publishMedia: vi.fn(async (_id: string) => ({ id: 'published-1' })), listRecentMedia: vi.fn(async (_limit?: number): Promise<any[]> => []) };
+    const client = { getPublishingLimit: vi.fn(async () => ({ quota_usage: 0, config: { quota_total: 100 } })), createMediaContainer: vi.fn(async (..._args: unknown[]) => ({ id: `container-${++next}` })), getContainerStatus: vi.fn(async (_id: string) => ({ status_code: 'FINISHED' })), publishMedia: vi.fn(async (_id: string) => ({ id: 'published-1' })), listRecentMedia: vi.fn(async (_limit?: number): Promise<{ media: any[]; hasMore: boolean }> => ({ media: [], hasMore: false })) };
     return { ...f, post, client, row: () => getMediaPostById(f.db, post.id) };
 }
 it('creates and publishes a ready image once', async () => { const f = await fixture(); try {
@@ -185,7 +185,7 @@ it('records a timed-out publish in the same run only when the post itself is alr
   try {
     f.client.publishMedia.mockRejectedValue(new InstagramTransportError(true));
     f.client.getContainerStatus.mockResolvedValueOnce({ status_code: 'FINISHED' }).mockResolvedValue({ status_code: 'PUBLISHED' });
-    f.client.listRecentMedia.mockResolvedValue([listed('media-1', { media_type: 'IMAGE', media_product_type: 'FEED' })]);
+    f.client.listRecentMedia.mockResolvedValue({ media: [listed('media-1', { media_type: 'IMAGE', media_product_type: 'FEED' })], hasMore: false });
     await processMediaPosts(f.db, f.client as any, 'a');
     expect(await f.row()).toMatchObject({ status: 'published', phase: 'published', published_media_id: 'media-1' });
     expect(f.client.publishMedia).toHaveBeenCalledOnce();
@@ -333,7 +333,7 @@ it.each([
     expect(await f.row()).toMatchObject({ status: 'processing', phase: 'publishing', attempt_count: 1 });
     expect((await f.row())?.error).toContain(`[reason: ${reason}]`);
     f.client.getContainerStatus.mockResolvedValue({ status_code: 'PUBLISHED' });
-    f.client.listRecentMedia.mockResolvedValue([listed('media-9', { timestamp: '2099-01-02T03:04:05+0000' }), listed('older', { timestamp: '2020-01-01T00:00:00+0000' }), listed('other-caption', { caption: 'Something else' })]);
+    f.client.listRecentMedia.mockResolvedValue({ media: [listed('media-9', { timestamp: '2099-01-02T03:04:05+0000' }), listed('older', { timestamp: '2020-01-01T00:00:00+0000' }), listed('other-caption', { caption: 'Something else' })], hasMore: false });
     await processMediaPosts(f.db, f.client as any, 'a');
     const row = await f.row();
     expect(row).toMatchObject({ status: 'published', phase: 'published', published_media_id: 'media-9' });
@@ -350,7 +350,7 @@ it('records the post from the list alone when the container cannot be read', asy
     f.client.publishMedia.mockRejectedValue(new InstagramTransportError(true));
     await processMediaPosts(f.db, f.client as any, 'a');
     f.client.getContainerStatus.mockRejectedValue(new Error('offline'));
-    f.client.listRecentMedia.mockResolvedValue([listed('media-1')]);
+    f.client.listRecentMedia.mockResolvedValue({ media: [listed('media-1')], hasMore: false });
     await processMediaPosts(f.db, f.client as any, 'a');
     expect(await f.row()).toMatchObject({ status: 'published', published_media_id: 'media-1' });
     expect(f.client.publishMedia).toHaveBeenCalledOnce();
@@ -390,11 +390,11 @@ it('does not pick between two posts with the same caption: unconfirmed when the 
   try {
     f.client.publishMedia.mockRejectedValue(new InstagramTransportError(true));
     await processMediaPosts(f.db, f.client as any, 'a');
-    f.client.listRecentMedia.mockResolvedValue([listed('twin-1'), listed('twin-2')]);
+    f.client.listRecentMedia.mockResolvedValue({ media: [listed('twin-1'), listed('twin-2')], hasMore: false });
     await processMediaPosts(f.db, f.client as any, 'a');
     expect(await f.row()).toMatchObject({ status: 'processing', phase: 'publishing', published_media_id: null });
     publishWindowPassed(f);
-    f.client.listRecentMedia.mockResolvedValue([listed('twin-1', { timestamp: '2099-01-01T00:00:00+0000' }), listed('twin-2', { timestamp: '2099-01-01T00:00:01+0000' })]);
+    f.client.listRecentMedia.mockResolvedValue({ media: [listed('twin-1', { timestamp: '2099-01-01T00:00:00+0000' }), listed('twin-2', { timestamp: '2099-01-01T00:00:01+0000' })], hasMore: false });
     await processMediaPosts(f.db, f.client as any, 'a');
     expect(await f.row()).toMatchObject({ status: 'failed', phase: 'uncertain', published_media_id: null, error: 'publication_unconfirmed: inspect Instagram before creating another post [reason: timeout; candidates=2]' });
     expect(f.client.publishMedia).toHaveBeenCalledOnce();
@@ -406,7 +406,7 @@ it('does not pick between two posts with the same caption: published without an 
     f.client.publishMedia.mockRejectedValue(new InstagramTransportError(true));
     await processMediaPosts(f.db, f.client as any, 'a');
     f.client.getContainerStatus.mockResolvedValue({ status_code: 'PUBLISHED' });
-    f.client.listRecentMedia.mockResolvedValue([listed('twin-1'), listed('twin-2')]);
+    f.client.listRecentMedia.mockResolvedValue({ media: [listed('twin-1'), listed('twin-2')], hasMore: false });
     await processMediaPosts(f.db, f.client as any, 'a');
     const row = await f.row();
     expect(row).toMatchObject({ status: 'published', published_media_id: null });
@@ -421,7 +421,7 @@ it('never takes a post another record owns, or one another unresolved record cou
     await processMediaPosts(f.db, f.client as any, 'a');
     // The only listed post already belongs to the other record.
     f.sqlite.prepare("UPDATE media_posts SET status='published',phase='published',published_media_id='media-1' WHERE id=?").run(twin.id);
-    f.client.listRecentMedia.mockResolvedValue([listed('media-1')]);
+    f.client.listRecentMedia.mockResolvedValue({ media: [listed('media-1')], hasMore: false });
     await processMediaPosts(f.db, f.client as any, 'a');
     expect(await f.row()).toMatchObject({ status: 'processing', published_media_id: null });
     // The other record's own publish is unresolved too: the single post could be either one's.
@@ -441,12 +441,12 @@ it('overlapping ticks after a lost answer read only, and settle the record once'
     f.client.publishMedia.mockRejectedValue(new InstagramTransportError(true));
     await processMediaPosts(f.db, f.client as any, 'a');
     f.client.getContainerStatus.mockResolvedValue({ status_code: 'PUBLISHED' });
-    f.client.listRecentMedia.mockResolvedValue([listed('media-1')]);
+    f.client.listRecentMedia.mockResolvedValue({ media: [listed('media-1')], hasMore: false });
     await Promise.all([processMediaPosts(f.db, f.client as any, 'a'), processMediaPosts(f.db, f.client as any, 'a'), processMediaPosts(f.db, f.client as any, 'a')]);
     const row = await f.row();
     expect(row).toMatchObject({ status: 'published', published_media_id: 'media-1', attempt_count: 1 });
     // A run that decided late on stale data must not overwrite the settled record.
-    f.client.listRecentMedia.mockResolvedValue([]);
+    f.client.listRecentMedia.mockResolvedValue({ media: [], hasMore: false });
     f.client.getContainerStatus.mockResolvedValue({ status_code: 'ERROR' });
     await processMediaPosts(f.db, f.client as any, 'a');
     expect(await f.row()).toMatchObject({ status: 'published', published_media_id: 'media-1', updated_at: row!.updated_at });
@@ -476,7 +476,7 @@ it('a row cut off mid-publish (no cause saved) is confirmed read-only and marked
     await processMediaPosts(f.db, f.client as any, 'a');
     f.sqlite.prepare("UPDATE media_posts SET phase='publishing',phase_started_at=? WHERE id=?").run(new Date().toISOString(), f.post.id);
     f.client.getContainerStatus.mockResolvedValue({ status_code: 'FINISHED' });
-    f.client.listRecentMedia.mockResolvedValue([listed('media-1')]);
+    f.client.listRecentMedia.mockResolvedValue({ media: [listed('media-1')], hasMore: false });
     await processMediaPosts(f.db, f.client as any, 'a');
     const row = await f.row();
     expect(row).toMatchObject({ status: 'published', published_media_id: 'media-1' });
@@ -495,7 +495,7 @@ it.each([
     for (let i = 0; i < 4; i++) await processMediaPosts(f.db, f.client as any, 'a');
     expect(await f.row()).toMatchObject({ status: 'processing', phase: 'publishing' });
     const wrong = type === 'reel' ? { media_type: 'IMAGE', media_product_type: 'FEED' } : { media_type: 'VIDEO', media_product_type: 'REELS' };
-    f.client.listRecentMedia.mockResolvedValue([listed('wrong-kind', wrong), listed('right-kind', kind)]);
+    f.client.listRecentMedia.mockResolvedValue({ media: [listed('wrong-kind', wrong), listed('right-kind', kind)], hasMore: false });
     await processMediaPosts(f.db, f.client as any, 'a');
     expect(await f.row()).toMatchObject({ status: 'published', published_media_id: 'right-kind' });
     expect(f.client.publishMedia).toHaveBeenCalledOnce();
@@ -521,7 +521,7 @@ it('story: confirmed from its container only, never matched against the post lis
   try {
     f.client.publishMedia.mockRejectedValue(new InstagramTransportError(true));
     await processMediaPosts(f.db, f.client as any, 'a');
-    f.client.listRecentMedia.mockResolvedValue([listed('not-a-story', { caption: undefined, media_type: 'IMAGE', media_product_type: 'FEED' })]);
+    f.client.listRecentMedia.mockResolvedValue({ media: [listed('not-a-story', { caption: undefined, media_type: 'IMAGE', media_product_type: 'FEED' })], hasMore: false });
     await processMediaPosts(f.db, f.client as any, 'a');
     expect(await f.row()).toMatchObject({ status: 'processing', phase: 'publishing' });
     f.client.getContainerStatus.mockResolvedValue({ status_code: 'PUBLISHED' });
@@ -538,7 +538,7 @@ it('does not record a post id that another record took in the meantime', async (
     f.client.publishMedia.mockRejectedValue(new InstagramTransportError(true));
     await processMediaPosts(f.db, f.client as any, 'a');
     // The other record gets the id after this run has read the list and the ownership rows.
-    f.client.listRecentMedia.mockImplementation(async () => [listed('media-1')]);
+    f.client.listRecentMedia.mockImplementation(async () => ({ media: [listed('media-1')], hasMore: false }));
     const all = f.db.prepare.bind(f.db);
     vi.spyOn(f.db, 'prepare').mockImplementation((sql: string) => {
       if (sql.startsWith("UPDATE media_posts SET status=?") && sql.includes('NOT EXISTS'))
@@ -555,12 +555,12 @@ it('does not call a match unique when the post list may continue on another page
   try {
     f.client.publishMedia.mockRejectedValue(new InstagramTransportError(true));
     await processMediaPosts(f.db, f.client as any, 'a');
-    const page = [listed('media-1'), ...Array.from({ length: 24 }, (_, i) => listed(`other-${i}`, { caption: `Other ${i}` }))];
-    f.client.listRecentMedia.mockResolvedValue(page);
+    // Instagram may cut a page short and still have more.
+    f.client.listRecentMedia.mockResolvedValue({ media: [listed('media-1')], hasMore: true });
     await processMediaPosts(f.db, f.client as any, 'a');
     expect(await f.row()).toMatchObject({ status: 'processing', phase: 'publishing', published_media_id: null });
-    // The same page reaching back before the request covers the whole window.
-    f.client.listRecentMedia.mockResolvedValue([...page.slice(0, 24), listed('old', { timestamp: '2020-01-01T00:00:00+0000' })]);
+    // A page reaching back before the request covers the whole window, whatever follows it.
+    f.client.listRecentMedia.mockResolvedValue({ media: [listed('media-1'), listed('old', { timestamp: '2020-01-01T00:00:00+0000' })], hasMore: true });
     await processMediaPosts(f.db, f.client as any, 'a');
     expect(await f.row()).toMatchObject({ status: 'published', published_media_id: 'media-1' });
     expect(f.client.publishMedia).toHaveBeenCalledOnce();
@@ -571,7 +571,7 @@ it('never takes a same-caption post that already existed before the publish requ
   try {
     f.client.publishMedia.mockRejectedValue(new InstagramTransportError(true));
     await processMediaPosts(f.db, f.client as any, 'a');
-    f.client.listRecentMedia.mockResolvedValue([listed('earlier', { timestamp: new Date(Date.now() - 30_000).toISOString() })]);
+    f.client.listRecentMedia.mockResolvedValue({ media: [listed('earlier', { timestamp: new Date(Date.now() - 30_000).toISOString() })], hasMore: false });
     await processMediaPosts(f.db, f.client as any, 'a');
     expect(await f.row()).toMatchObject({ status: 'processing', phase: 'publishing', published_media_id: null });
     f.client.getContainerStatus.mockResolvedValue({ status_code: 'PUBLISHED' });
@@ -585,7 +585,7 @@ it('a post without a caption is confirmed only when its container says PUBLISHED
     f.sqlite.prepare('UPDATE media_posts SET caption=NULL').run();
     f.client.publishMedia.mockRejectedValue(new InstagramTransportError(true));
     await processMediaPosts(f.db, f.client as any, 'a');
-    f.client.listRecentMedia.mockResolvedValue([listed('no-caption', { caption: undefined })]);
+    f.client.listRecentMedia.mockResolvedValue({ media: [listed('no-caption', { caption: undefined })], hasMore: false });
     await processMediaPosts(f.db, f.client as any, 'a');
     expect(await f.row()).toMatchObject({ status: 'processing', phase: 'publishing', published_media_id: null });
     f.client.getContainerStatus.mockResolvedValue({ status_code: 'PUBLISHED' });

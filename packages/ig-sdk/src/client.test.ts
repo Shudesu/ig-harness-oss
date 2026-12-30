@@ -110,7 +110,9 @@ it('lists recent media with only the fields needed to recognise a post', async (
   const fetch = vi.fn(async () => new Response(JSON.stringify({ data: [{ id: 'm1', caption: 'c', media_type: 'VIDEO', media_product_type: 'REELS', timestamp: '2026-01-01T00:00:00+0000' }] })));
   vi.stubGlobal('fetch', fetch);
   const client = new InstagramClient({ accessToken: 'test', igUserId: '123' });
-  await expect(client.listRecentMedia()).resolves.toEqual([expect.objectContaining({ id: 'm1' })]);
+  await expect(client.listRecentMedia()).resolves.toEqual({ media: [expect.objectContaining({ id: 'm1' })], hasMore: false });
+  fetch.mockResolvedValueOnce(new Response(JSON.stringify({ data: [], paging: { next: 'https://graph.example.invalid/next' } })));
+  await expect(client.listRecentMedia()).resolves.toEqual({ media: [], hasMore: true });
   const url = String((fetch.mock.calls[0] as unknown[])[0]);
   expect(url).toContain('/123/media?fields=id,caption,media_type,media_product_type,timestamp&limit=25');
   expect(url).not.toContain('media_url');
