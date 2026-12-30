@@ -425,11 +425,11 @@ it('never takes a post another record owns, or one another unresolved record cou
     await processMediaPosts(f.db, f.client as any, 'a');
     expect(await f.row()).toMatchObject({ status: 'processing', published_media_id: null });
     // The other record's own publish is unresolved too: the single post could be either one's.
-    f.sqlite.prepare("UPDATE media_posts SET status='failed',phase='uncertain',published_media_id=NULL,phase_started_at=? WHERE id=?").run(new Date().toISOString(), twin.id);
+    f.sqlite.prepare("UPDATE media_posts SET status='failed',phase='uncertain',published_media_id=NULL,phase_started_at=?,error='publication_unconfirmed: inspect Instagram before creating another post' WHERE id=?").run(new Date().toISOString(), twin.id);
     await processMediaPosts(f.db, f.client as any, 'a');
     expect(await f.row()).toMatchObject({ status: 'processing', published_media_id: null });
-    // Once the other record is clearly refused, the post can only be this one's.
-    f.sqlite.prepare("UPDATE media_posts SET phase='rejected' WHERE id=?").run(twin.id);
+    // A record that failed before any publish request cannot own a post, so the match is this one's.
+    f.sqlite.prepare("UPDATE media_posts SET error='creation_unconfirmed: inspect Instagram before creating another post' WHERE id=?").run(twin.id);
     await processMediaPosts(f.db, f.client as any, 'a');
     expect(await f.row()).toMatchObject({ status: 'published', published_media_id: 'media-1' });
     expect(f.client.publishMedia).toHaveBeenCalledOnce();
@@ -563,6 +563,34 @@ it('does not call a match unique when the post list may continue on another page
     f.client.listRecentMedia.mockResolvedValue([...page.slice(0, 24), listed('old', { timestamp: '2020-01-01T00:00:00+0000' })]);
     await processMediaPosts(f.db, f.client as any, 'a');
     expect(await f.row()).toMatchObject({ status: 'published', published_media_id: 'media-1' });
+    expect(f.client.publishMedia).toHaveBeenCalledOnce();
+  } finally { f.sqlite.close(); }
+});
+it('never takes a same-caption post that already existed before the publish request', async () => {
+  const f = await fixture('reel');
+  try {
+    f.client.publishMedia.mockRejectedValue(new InstagramTransportError(true));
+    await processMediaPosts(f.db, f.client as any, 'a');
+    f.client.listRecentMedia.mockResolvedValue([listed('earlier', { timestamp: new Date(Date.now() - 30_000).toISOString() })]);
+    await processMediaPosts(f.db, f.client as any, 'a');
+    expect(await f.row()).toMatchObject({ status: 'processing', phase: 'publishing', published_media_id: null });
+    f.client.getContainerStatus.mockResolvedValue({ status_code: 'PUBLISHED' });
+    await processMediaPosts(f.db, f.client as any, 'a');
+    expect(await f.row()).toMatchObject({ status: 'published', published_media_id: null });
+  } finally { f.sqlite.close(); }
+});
+it('a post without a caption is confirmed only when its container says PUBLISHED', async () => {
+  const f = await fixture('reel');
+  try {
+    f.sqlite.prepare('UPDATE media_posts SET caption=NULL').run();
+    f.client.publishMedia.mockRejectedValue(new InstagramTransportError(true));
+    await processMediaPosts(f.db, f.client as any, 'a');
+    f.client.listRecentMedia.mockResolvedValue([listed('no-caption', { caption: undefined })]);
+    await processMediaPosts(f.db, f.client as any, 'a');
+    expect(await f.row()).toMatchObject({ status: 'processing', phase: 'publishing', published_media_id: null });
+    f.client.getContainerStatus.mockResolvedValue({ status_code: 'PUBLISHED' });
+    await processMediaPosts(f.db, f.client as any, 'a');
+    expect(await f.row()).toMatchObject({ status: 'published', published_media_id: 'no-caption' });
     expect(f.client.publishMedia).toHaveBeenCalledOnce();
   } finally { f.sqlite.close(); }
 });

@@ -7,8 +7,9 @@ const DEFAULT_QUOTA_TOTAL = 50; // Fallback only; prefer Meta's returned quota_t
 const PUBLISH_CONFIRM_WINDOW_MS = 15 * 60000;
 const PUBLISH_PENDING = '公開の結果を確認中です。Instagramから応答が届かなかったため、自動で確認します。同じ投稿を作り直さないでください。';
 const PUBLISH_UNCONFIRMED = 'publication_unconfirmed: inspect Instagram before creating another post';
-// Instagram stamps a post with its publish time; allow for clock differences against our claim time.
-const MEDIA_CLOCK_SKEW_MS = 2 * 60000;
+// Instagram stamps a post with its publish time in whole seconds. Anything stamped before our claim
+// existed before the request and can never be its result, so only that rounding is allowed for.
+const MEDIA_TIME_ROUNDING_MS = 1000;
 const RECENT_MEDIA_LIMIT = 25;
 export async function processMediaPosts(db: D1Database, client: InstagramClient, accountId: string, now = jstNow()): Promise<void> {
     for (const post of await getDueMediaPosts(db, accountId, now))
@@ -223,7 +224,8 @@ async function confirmSentPublish(db: D1Database, client: InstagramClient, post:
         found = await findPublishedMedia(db, client, post);
     }
     catch { /* unreadable list: decide from the container alone */ }
-    if (found.media) {
+    // Without a caption the list alone proves nothing; then the container has to say PUBLISHED too.
+    if (found.media && (container === 'PUBLISHED' || normalizeCaption(post.caption))) {
         await settlePublishing(db, post.id, { status: 'published', phase: 'published', published_media_id: found.media.id, error: `recovered: publish answer missing [reason: ${reason}]; container=${container}; matched the post published_at=${new Date(parseGraphTime(found.media.timestamp)).toISOString()}` });
         return;
     }
@@ -247,7 +249,7 @@ async function findPublishedMedia(db: D1Database, client: InstagramClient, post:
     if (post.post_type === 'story' || !Number.isFinite(started))
         return { media: null, candidates: 0 };
     const caption = normalizeCaption(post.caption);
-    const since = started - MEDIA_CLOCK_SKEW_MS;
+    const since = started - MEDIA_TIME_ROUNDING_MS;
     const recent = await client.listRecentMedia(RECENT_MEDIA_LIMIT);
     // A full page with nothing older than the request may continue on the next page: uniqueness is unknown.
     if (recent.length >= RECENT_MEDIA_LIMIT && !recent.some((media) => parseGraphTime(media?.timestamp) < since))
@@ -263,9 +265,10 @@ async function findPublishedMedia(db: D1Database, client: InstagramClient, post:
     if (candidates.length !== 1)
         return { media: null, candidates: candidates.length };
     // Another row with the same caption whose own publish has no recorded post could be the owner.
-    const rivals = await db.prepare("SELECT caption FROM media_posts WHERE account_id=? AND id<>? AND post_type=? AND published_media_id IS NULL AND phase IN ('publishing','published','uncertain') AND phase_started_at>=?")
-        .bind(post.account_id, post.id, post.post_type, new Date(started - PUBLISH_CONFIRM_WINDOW_MS - MEDIA_CLOCK_SKEW_MS).toISOString()).all<{ caption: string | null }>();
-    if (rivals.results.some((row) => normalizeCaption(row.caption) === caption))
+    // 'uncertain' also holds rows that failed before any publish request; those cannot own a post.
+    const rivals = await db.prepare("SELECT caption,phase,error FROM media_posts WHERE account_id=? AND id<>? AND post_type=? AND published_media_id IS NULL AND phase IN ('publishing','published','uncertain') AND phase_started_at>=?")
+        .bind(post.account_id, post.id, post.post_type, new Date(started - PUBLISH_CONFIRM_WINDOW_MS - MEDIA_TIME_ROUNDING_MS).toISOString()).all<{ caption: string | null; phase: string; error: string | null }>();
+    if (rivals.results.some((row) => normalizeCaption(row.caption) === caption && (row.phase !== 'uncertain' || /^publication_unconfirmed|after the publish request/.test(row.error ?? ''))))
         return { media: null, candidates: 2 };
     return { media: candidates[0]!, candidates: 1 };
 }
